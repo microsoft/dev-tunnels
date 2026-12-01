@@ -34,7 +34,7 @@
     <FluentAssertionsVersion>8.9.0</FluentAssertionsVersion>
     <NetAnalyzersPackageVersion>10.0.201</NetAnalyzersPackageVersion>
     <MicroBuildCoreVersion>1.0.0</MicroBuildCoreVersion>
-    <MicrosoftAspNetCoreWebUtilitiesPackageVersion>8.0.25</MicrosoftAspNetCoreWebUtilitiesPackageVersion>
+    <MicrosoftAspNetCoreWebUtilitiesPackageVersion>8.0.34</MicrosoftAspNetCoreWebUtilitiesPackageVersion>
     <MicrosoftNETTestSdkVersion>18.3.0</MicrosoftNETTestSdkVersion>
     <MoqVersion>4.20.72</MoqVersion>
     <NerdBankGitVersioningVersion>3.9.50</NerdBankGitVersioningVersion>
