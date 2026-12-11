@@ -29,7 +29,7 @@ internal class FollowRedirectsHttpHandler : DelegatingHandler
     }.Select(service => new Uri(service.ServiceUri).IdnHost["global.".Length..]).ToArray();
 
     private readonly string? firstPartyServiceZone;
-    private IReadOnlyCollection<Uri> additionalTrustedRedirectOrigins = Array.Empty<Uri>();
+    private volatile IReadOnlyCollection<Uri> additionalTrustedRedirectOrigins = Array.Empty<Uri>();
 
     public FollowRedirectsHttpHandler(HttpMessageHandler innerHandler, Uri serviceUri)
         : base(innerHandler)
@@ -37,7 +37,9 @@ internal class FollowRedirectsHttpHandler : DelegatingHandler
         if (serviceUri.Scheme == Uri.UriSchemeHttps && serviceUri.IsDefaultPort)
         {
             this.firstPartyServiceZone = Array.Find(
-                FirstPartyServiceZones, zone => IsServiceHost(serviceUri.IdnHost, zone));
+                FirstPartyServiceZones, zone =>
+                    string.Equals(serviceUri.IdnHost, zone, StringComparison.OrdinalIgnoreCase) ||
+                    IsServiceHost(serviceUri.IdnHost, zone));
         }
     }
 
@@ -79,7 +81,7 @@ internal class FollowRedirectsHttpHandler : DelegatingHandler
             response.Headers.Location is Uri location; redirectCount++)
         {
             if (!Uri.TryCreate(currentUri, location, out var redirectUri) ||
-                !IsTrustedRedirect(currentUri, redirectUri, trustedOrigins))
+                !IsTrustedRedirect(originalUri, currentUri, redirectUri, trustedOrigins))
             {
                 break;
             }
@@ -102,6 +104,11 @@ internal class FollowRedirectsHttpHandler : DelegatingHandler
                 redirectedRequest.Headers.Add(header.Key, header.Value);
             }
 
+            foreach (var option in request.Options)
+            {
+                redirectedRequest.Options.Set(new HttpRequestOptionsKey<object?>(option.Key), option.Value);
+            }
+
             response.Dispose();
             response = await base.SendAsync(redirectedRequest, cancellation);
             currentUri = redirectUri;
@@ -111,7 +118,7 @@ internal class FollowRedirectsHttpHandler : DelegatingHandler
     }
 
     private bool IsTrustedRedirect(
-        Uri currentUri, Uri redirectUri, IReadOnlyCollection<Uri> trustedOrigins)
+        Uri originalUri, Uri currentUri, Uri redirectUri, IReadOnlyCollection<Uri> trustedOrigins)
     {
         if (redirectUri.Host.Length == 0 || redirectUri.UserInfo.Length != 0 ||
             (redirectUri.Scheme != Uri.UriSchemeHttp && redirectUri.Scheme != Uri.UriSchemeHttps) ||
@@ -120,7 +127,8 @@ internal class FollowRedirectsHttpHandler : DelegatingHandler
             return false;
         }
 
-        return IsSameOrigin(currentUri, redirectUri) ||
+        return IsSameOrigin(originalUri, redirectUri) ||
+            IsSameOrigin(currentUri, redirectUri) ||
             (this.firstPartyServiceZone != null && redirectUri.Scheme == Uri.UriSchemeHttps &&
                 redirectUri.IsDefaultPort && IsServiceHost(redirectUri.IdnHost, this.firstPartyServiceZone)) ||
             trustedOrigins.Any(origin => IsSameOrigin(origin, redirectUri));
@@ -132,11 +140,6 @@ internal class FollowRedirectsHttpHandler : DelegatingHandler
 
     private static bool IsServiceHost(string host, string zone)
     {
-        if (string.Equals(host, zone, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
         var separator = host.IndexOf('.');
         if (separator < 0 || !string.Equals(host[(separator + 1)..], zone, StringComparison.OrdinalIgnoreCase))
         {
