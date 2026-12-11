@@ -19,7 +19,11 @@ use crate::{
     },
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use futures_util::{stream::FuturesUnordered, StreamExt};
+use futures_util::{
+    future::{AbortHandle, AbortRegistration, Abortable},
+    stream::FuturesUnordered,
+    FutureExt, StreamExt,
+};
 use russh::{
     keys::{
         ssh_key::private::{KeypairData, RsaKeypair},
@@ -29,7 +33,7 @@ use russh::{
     ChannelMsg, ChannelOpenFailure,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream},
     net::TcpStream,
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
@@ -53,6 +57,7 @@ type PortMap = HashMap<u32, mpsc::UnboundedSender<ForwardedPortConnection>>;
 const HOST_ID_HEADER_NAME: &str = "X-Tunnels-Host-Process-Id";
 const ENCRYPTED_HOST_PROTOCOL: &str = "tunnel-relay-host-v1-ssh";
 const CLIENT_STREAM_CHANNEL: &str = "client-ssh-session-stream";
+const RELAY_CHANNEL_WINDOW: u32 = 5 * 1024 * 1024;
 
 /// The RelayTunnelHost can host connections via the tunneling service. After
 /// creating it, you will generally want to run `connect()` to create a new
@@ -131,8 +136,8 @@ pub struct RelayTunnelHost {
 /// connected channels to update them in realtime. Each port also has a channel
 /// on which incoming connections can be received.
 ///
-/// When the relay opens a channel for a client, russh wraps it as a stream
-/// for the inner SSH server, which runs in its own Tokio task.
+/// When the relay opens a channel for a client, a bounded stream carries its
+/// data to the inner SSH server, which runs in its own Tokio task.
 ///
 /// It watches the ports list, and when new forwarded channels are made, it
 /// wraps those in a ForwardedPortConnection struct, and sends those to the
@@ -208,9 +213,8 @@ impl RelayTunnelHost {
                         return client_session.await;
                     }
                     channel = channels.recv() => match channel {
-                        Some(channel) => {
-                            log::debug!("opened new client on channel {}", channel.id());
-                            server.run_stream(channel.into_stream(), ports_rx.clone());
+                        Some(stream) => {
+                            server.run_stream(stream, ports_rx.clone());
                         }
                         None => return client_session.await,
                     },
@@ -356,12 +360,12 @@ impl RelayTunnelHost {
     ) -> Result<
         (
             russh::client::Handle<Client>,
-            mpsc::Receiver<russh::Channel<russh::client::Msg>>,
+            mpsc::Receiver<RelayClientStream>,
         ),
         russh::Error,
     > {
         let config = russh::client::Config {
-            window_size: 1024 * 1024 * 5,
+            window_size: RELAY_CHANNEL_WINDOW,
             preferred: russh::Preferred {
                 kex: (&[russh::kex::ECDH_SHA2_NISTP256, russh::kex::DH_G16_SHA512][..]).into(),
                 key: (&[Algorithm::Ecdsa {
@@ -519,7 +523,7 @@ impl ForwardedPortConnection {
         self.channel.data(d).await.map_err(|_| ())
     }
 
-    /// Receives data from the connection, returning None when it's closed.
+    /// Receives data from the connection, returning None when the peer stops sending.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
         loop {
             match self.channel.wait().await? {
@@ -632,67 +636,81 @@ struct Server {
 impl Server {
     pub fn run_stream(
         &mut self,
-        rw: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        connection: RelayClientStream,
         mut ports: watch::Receiver<PortMap>,
     ) -> JoinHandle<Result<(), russh::Error>> {
         let mut server_session = self.new_client(None);
         let mut server_connection_rx = server_session.take_rx().expect("expected to have tx");
-        let authed_tx = server_session.take_authed().expect("expected to have tx");
+        let authed_rx = server_session.take_authed().expect("expected to have rx");
 
         let config = self.config.clone();
         tokio::spawn(async move {
-            log::debug!("starting to serve host relay client session");
-            let session = match russh::server::run_stream(config, rw, server_session).await {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!("error handshaking session: {}", e);
-                    return Err(e);
+            let RelayClientStream {
+                stream,
+                abort,
+                _stream_alive,
+            } = connection;
+            let serve = async move {
+                log::debug!("starting to serve host relay client session");
+                let (handle, session) = russh::server::start_stream(config, stream, server_session)
+                    .await
+                    .inspect_err(|e| log::error!("error handshaking session: {}", e))?;
+
+                let forward_ports = async move {
+                    if authed_rx.await.is_err() {
+                        log::debug!("connection closed before auth");
+                        return Ok(());
+                    }
+
+                    log::debug!("host relay client session successfully authed");
+                    let mut known_ports: PortMap = HashMap::new();
+                    let mut watch_ports = true;
+
+                    loop {
+                        tokio::select! {
+                            cnx = server_connection_rx.recv() => match cnx {
+                                Some(cnx) => {
+                                    if let Some(p) = known_ports.get(&cnx.port) {
+                                        p.send(cnx).ok(); // ignore error, could have dropped in the meantime
+                                    } else {
+                                        log::debug!("rejecting connection to unknown port {}", cnx.port);
+                                        cnx.close().await;
+                                    }
+                                },
+                                None => {
+                                    log::debug!("no more connections on host relay client session, ending");
+                                    return Ok(());
+                                },
+                            },
+                            change = ports.changed(), if watch_ports => {
+                                if change.is_err() {
+                                    watch_ports = false;
+                                    continue;
+                                }
+                                let new_ports = ports.borrow().clone();
+                                for port in new_ports.keys() {
+                                    if !known_ports.contains_key(port) {
+                                        handle.forward_tcpip("127.0.0.1".to_string(), *port).await.ok();
+                                    }
+                                }
+                                for port in known_ports.keys() {
+                                    if !new_ports.contains_key(port) {
+                                        handle.cancel_forward_tcpip("127.0.0.1".to_string(), *port).await.ok();
+                                    }
+                                }
+
+                                known_ports = new_ports;
+                            },
+                        }
+                    }
+                };
+                tokio::select! {
+                    result = session => result,
+                    result = forward_ports => result,
                 }
             };
-
-            if authed_tx.await.is_err() {
-                log::debug!("connection closed before auth");
-                return Ok(()); // session closed
-            }
-
-            log::debug!("host relay client session successfully authed");
-            let mut known_ports: PortMap = HashMap::new();
-            tokio::pin!(session);
-
-            loop {
-                tokio::select! {
-                    r = &mut session => return r,
-                    cnx = server_connection_rx.recv() => match cnx {
-                        Some(cnx) => {
-                            if let Some(p) = known_ports.get(&cnx.port) {
-                                p.send(cnx).ok(); // ignore error, could have dropped in the meantime
-                            } else {
-                                log::debug!("rejecting connection to unknown port {}", cnx.port);
-                                cnx.close().await;
-                            }
-                        },
-                        None => {
-                            log::debug!("no more connections on host relay client session, ending");
-                            return Ok(());
-                        },
-                    },
-                    _ = ports.changed() => {
-                        let new_ports = ports.borrow().clone();
-                        for port in new_ports.keys() {
-                            if !known_ports.contains_key(port) {
-                                session.handle().forward_tcpip("127.0.0.1".to_string(), *port).await.ok();
-                            }
-                        }
-                        for port in known_ports.keys() {
-                            if !new_ports.contains_key(port) {
-                                session.handle().cancel_forward_tcpip("127.0.0.1".to_string(), *port).await.ok();
-                            }
-                        }
-
-                        known_ports = new_ports;
-                    },
-                }
-            }
+            // Overflow must drop the inner session even if its own channel queue is blocked.
+            Abortable::new(serve, abort).await.unwrap_or(Ok(()))
         })
     }
 }
@@ -702,7 +720,7 @@ impl Server {
 async fn forward_port_to_tcp(port: u16, mut rx: mpsc::UnboundedReceiver<ForwardedPortConnection>) {
     let ipv4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let ipv6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
-    while let Some(mut conn) = rx.recv().await {
+    while let Some(conn) = rx.recv().await {
         // Try connecting to ipv4 and ipv6 in parallel, using the first successful
         // connection in the stream. A downside is that it means if different sevices
         // are listening on the ports, the forwarded application is non-deterministic.
@@ -736,38 +754,12 @@ async fn forward_port_to_tcp(port: u16, mut rx: mpsc::UnboundedReceiver<Forwarde
         log::debug!("Forwarded connection to port {}", port);
 
         tokio::spawn(async move {
-            let mut read_buf = vec![0u8; 1024 * 64].into_boxed_slice();
-            loop {
-                tokio::select! {
-                    n = stream.read(&mut read_buf) => match n {
-                        Ok(0) => {
-                            log::debug!("EOF from TCP stream, ending");
-                            break;
-                        },
-                        Ok(n) => {
-                            if (conn.send(&read_buf[..n]).await).is_err() {
-                                log::debug!("channel was closed, ending forwarded port");
-                                break;
-                            }
-                        },
-                        Err(e) => {
-                            log::debug!("error from TCP stream, ending: {}", e);
-                            break;
-                        }
-                    },
-                    m = conn.recv() => match m {
-                        Some(data) => {
-                            if let Err(e) = stream.write_all(&data).await {
-                                log::debug!("error writing data to channel, ending: {}", e);
-                                break;
-                            }
-                        },
-                        None => {
-                            log::debug!("EOF from channel, ending");
-                            break;
-                        }
-                    }
-                }
+            if let Err(e) = tokio::io::copy_bidirectional(&mut conn.into_rw(), &mut stream).await {
+                log::debug!(
+                    "Error forwarding local TCP connection on port {}: {}",
+                    port,
+                    e
+                );
             }
         });
     }
@@ -872,13 +864,86 @@ impl russh::server::Handler for ServerHandle {
     }
 }
 
+struct RelayClientStream {
+    stream: DuplexStream,
+    abort: AbortRegistration,
+    // Dropping this sender stops the pump even if the channel's write window is full.
+    _stream_alive: oneshot::Sender<()>,
+}
+
+impl RelayClientStream {
+    fn new(channel: russh::Channel<russh::client::Msg>) -> Self {
+        let (stream, transport) = tokio::io::duplex(RELAY_CHANNEL_WINDOW as usize);
+        let (stream_alive, mut stream_dropped) = oneshot::channel();
+        let (abort_session, abort) = AbortHandle::new_pair();
+        tokio::spawn(async move {
+            let id = channel.id();
+            let (mut messages, channel) = channel.split();
+            let result = {
+                let (mut from_inner, mut to_inner) = tokio::io::split(transport);
+                let mut writer = std::pin::pin!(channel.make_writer());
+                let incoming = async {
+                    let mut received_eof = false;
+                    while let Some(message) = messages.wait().await {
+                        match message {
+                            ChannelMsg::Data { data } if !received_eof => {
+                                // Never wait for the inner session here: russh's dispatcher
+                                // must be able to deliver messages for the other channels.
+                                // Pending thus means that the per-client byte buffer is full,
+                                // not that Tokio's cooperative budget was exhausted.
+                                match tokio::task::unconstrained(to_inner.write_all(&data))
+                                    .now_or_never()
+                                {
+                                    Some(result) => result?,
+                                    None => {
+                                        return Err(io::Error::other("relay client buffer is full"))
+                                    }
+                                }
+                            }
+                            ChannelMsg::Eof => {
+                                received_eof = true;
+                                to_inner.shutdown().await?;
+                            }
+                            ChannelMsg::Close => break,
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                };
+                let outgoing = async {
+                    tokio::io::copy(&mut from_inner, &mut writer).await?;
+                    writer.shutdown().await?;
+                    // An inner write EOF does not stop the incoming direction.
+                    std::future::pending::<io::Result<()>>().await
+                };
+                tokio::select! {
+                    result = incoming => result,
+                    result = outgoing => result,
+                    _ = &mut stream_dropped => Ok(()),
+                }
+            };
+            if let Err(e) = result {
+                log::debug!("Closing relay client channel {}: {}", id, e);
+                abort_session.abort();
+            }
+            drop(messages);
+            channel.close().await.ok();
+        });
+        Self {
+            stream,
+            abort,
+            _stream_alive: stream_alive,
+        }
+    }
+}
+
 /// Receives v1 client SSH streams from the relay.
 struct Client {
-    sender: mpsc::Sender<russh::Channel<russh::client::Msg>>,
+    sender: mpsc::Sender<RelayClientStream>,
 }
 
 impl Client {
-    fn new() -> (Self, mpsc::Receiver<russh::Channel<russh::client::Msg>>) {
+    fn new() -> (Self, mpsc::Receiver<RelayClientStream>) {
         let (sender, receiver) = mpsc::channel(32);
         (Self { sender }, receiver)
     }
@@ -909,7 +974,8 @@ impl russh::client::Handler for Client {
         match self.sender.try_reserve() {
             Ok(permit) => {
                 reply.accept().await;
-                permit.send(channel);
+                log::debug!("opened new client on channel {}", channel.id());
+                permit.send(RelayClientStream::new(channel));
             }
             Err(_) => reply.reject(ChannelOpenFailure::ResourceShortage).await,
         }
@@ -958,7 +1024,39 @@ impl std::future::Future for RelayHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connections::relay_tunnel_client::RelayTunnelClient;
+    use crate::connections::relay_tunnel_client::{relay_tcp_to_channel, RelayTunnelClient};
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    #[tokio::test]
+    async fn relay_channel_abort_closes_inner_session() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let host_key = generate_host_key();
+            let advertised = encode_host_public_keys(&host_key);
+            let mut host = RelayTunnelHost::make_ssh_server(host_key);
+            let (stream, peer) = tokio::io::duplex(64 * 1024);
+            let (abort, registration) = AbortHandle::new_pair();
+            let (alive, dropped) = oneshot::channel();
+            let (_ports, port_updates) = watch::channel(HashMap::new());
+            let session = host.run_stream(
+                RelayClientStream {
+                    stream,
+                    abort: registration,
+                    _stream_alive: alive,
+                },
+                port_updates,
+            );
+            let mut client = RelayTunnelClient::make_ssh_session(peer, advertised)
+                .await
+                .unwrap();
+            assert!(client.authenticate_none("tunnel").await.unwrap().success());
+            abort.abort();
+            session.await.unwrap().unwrap();
+            let _ = client.await;
+            assert!(dropped.await.is_err());
+        })
+        .await
+        .expect("inner SSH session did not stop after abort");
+    }
 
     // Run with: cargo test --features connections encrypted_outer_ssh -- --ignored
     #[tokio::test]
@@ -992,11 +1090,16 @@ mod tests {
                 .unwrap();
             let (session, mut channels) =
                 RelayTunnelHost::make_ssh_client(transport).await.unwrap();
+            let stalled = channels
+                .recv()
+                .await
+                .expect("relay did not open stalled channel");
             let channel = channels
                 .recv()
                 .await
                 .expect("relay did not open a v1 client channel");
-            let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
+            assert!(stalled.abort.handle().is_aborted());
+            let (mut reader, mut writer) = tokio::io::split(channel.stream);
             // Cross the relay's configured rekey limit while sending and receiving.
             let payload = vec![0x5a; 9 * 1024 * 1024];
             let mut response = vec![0; payload.len()];
@@ -1007,6 +1110,7 @@ mod tests {
             assert_eq!(payload, response);
             writer.shutdown().await.unwrap();
             assert!(fixture.wait().await.unwrap().success());
+            drop(stalled);
             drop(session);
         })
         .await
@@ -1116,6 +1220,65 @@ mod tests {
         })
         .await
         .expect("SSH forwarding did not complete");
+    }
+
+    #[tokio::test]
+    async fn tcp_forwarding_preserves_the_response_after_write_eof() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let host_key = generate_host_key();
+            let advertised = encode_host_public_keys(&host_key);
+            let mut host = RelayTunnelHost::make_ssh_server(host_key);
+            let mut handler = host.new_client(None);
+            let forwarded = handler.take_rx().unwrap();
+            let (server_stream, client_stream) = tokio::io::duplex(64 * 1024);
+            let (server, client) = tokio::join!(
+                russh::server::run_stream(host.config, server_stream, handler),
+                RelayTunnelClient::make_ssh_session(client_stream, advertised),
+            );
+            let _server = server.unwrap();
+            let mut client = client.unwrap();
+            assert!(client.authenticate_none("tunnel").await.unwrap().success());
+
+            let service = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = service.local_addr().unwrap().port();
+            let host_forwarder = tokio::spawn(forward_port_to_tcp(port, forwarded));
+            let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (requester, accepted) = tokio::join!(
+                TcpStream::connect(proxy.local_addr().unwrap()),
+                proxy.accept()
+            );
+            let mut requester = requester.unwrap();
+            let (socket, _) = accepted.unwrap();
+
+            let request = async {
+                requester.write_all(b"request").await.unwrap();
+                requester.shutdown().await.unwrap();
+                let mut response = Vec::new();
+                requester.read_to_end(&mut response).await.unwrap();
+                assert_eq!(response, b"response");
+            };
+            let respond = async {
+                let (mut service_stream, _) = service.accept().await.unwrap();
+                let mut request = Vec::new();
+                service_stream.read_to_end(&mut request).await.unwrap();
+                assert_eq!(request, b"request");
+                service_stream.write_all(b"response").await.unwrap();
+                service_stream.shutdown().await.unwrap();
+            };
+            let (_, _, result) = tokio::join!(
+                request,
+                respond,
+                relay_tcp_to_channel(socket, &client, port)
+            );
+            result.unwrap();
+            client
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await
+                .unwrap();
+            host_forwarder.await.unwrap();
+        })
+        .await
+        .expect("half-closed TCP forwarding did not complete");
     }
 
     /// Regression test for an interop bug where the host advertised RSA

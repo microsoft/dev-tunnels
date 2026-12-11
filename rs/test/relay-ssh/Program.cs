@@ -49,6 +49,28 @@ relay.Authenticating += (_, e) =>
 };
 await relay.ConnectAsync(peer.GetStream(), cancellation);
 await authenticated.Task.WaitAsync(cancellation);
+
+// One client stops reading; the relay should still be able to open and use another channel.
+using (var stalled = await relay.OpenChannelAsync(
+    new ChannelOpenMessage { ChannelType = "client-ssh-session-stream" }, null, cancellation))
+{
+    var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    stalled.Closed += (_, _) => closed.TrySetResult();
+    var chunk = new byte[32 * 1024];
+    for (int i = 0; i < 192 && !stalled.IsClosed; ++i)
+    {
+        try
+        {
+            await stalled.SendAsync(Microsoft.DevTunnels.Ssh.Buffer.From(chunk), cancellation);
+        }
+        catch (ObjectDisposedException) when (stalled.IsClosed)
+        {
+            break;
+        }
+    }
+    await closed.Task.WaitAsync(cancellation);
+}
+
 var channel = await relay.OpenChannelAsync(
     new ChannelOpenMessage { ChannelType = "client-ssh-session-stream" }, null, cancellation);
 await using var stream = new SshStream(channel);

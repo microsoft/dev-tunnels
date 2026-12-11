@@ -17,7 +17,7 @@ use russh::{
     ChannelMsg,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     net::TcpListener,
     sync::watch,
 };
@@ -266,7 +266,7 @@ impl ClientRelayHandle {
 }
 
 /// Relays data between a local TCP stream and a tunnel channel.
-async fn relay_tcp_to_channel(
+pub(super) async fn relay_tcp_to_channel(
     mut stream: tokio::net::TcpStream,
     session: &russh::client::Handle<TunnelClientHandler>,
     port: u16,
@@ -275,47 +275,7 @@ async fn relay_tcp_to_channel(
         .channel_open_direct_tcpip("127.0.0.1", port as u32, "127.0.0.1", 0)
         .await
         .map_err(|e| io::Error::other(format!("failed to open channel: {}", e)))?;
-    let mut conn = PortConnection { channel };
-
-    let mut read_buf = vec![0u8; 1024 * 64].into_boxed_slice();
-    loop {
-        tokio::select! {
-            n = stream.read(&mut read_buf) => match n {
-                Ok(0) => {
-                    log::debug!("EOF from local TCP stream on port {}", port);
-                    conn.close().await;
-                    break;
-                }
-                Ok(n) => {
-                    if conn.send(&read_buf[..n]).await.is_err() {
-                        log::debug!("channel closed while writing on port {}", port);
-                        stream.shutdown().await.ok();
-                        break;
-                    }
-                }
-                Err(e) => {
-                    log::debug!("error reading from local TCP on port {}: {}", port, e);
-                    conn.close().await;
-                    break;
-                }
-            },
-            data = conn.recv() => match data {
-                Some(data) => {
-                    if let Err(e) = stream.write_all(&data).await {
-                        log::debug!("error writing to local TCP on port {}: {}", port, e);
-                        conn.close().await;
-                        break;
-                    }
-                }
-                None => {
-                    log::debug!("channel closed on port {}", port);
-                    stream.shutdown().await.ok();
-                    break;
-                }
-            },
-        }
-    }
-
+    tokio::io::copy_bidirectional(&mut stream, &mut channel.into_stream()).await?;
     Ok(())
 }
 
@@ -331,7 +291,7 @@ impl PortConnection {
         self.channel.data(d).await.map_err(|e| e.into())
     }
 
-    /// Receives data from the connection, returning None when it's closed.
+    /// Receives data from the connection, returning None when the peer stops sending.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
         loop {
             match self.channel.wait().await {
