@@ -13,7 +13,7 @@ use std::{
 use crate::{contracts::TunnelEndpoint, management::TunnelManagementClient};
 use async_trait::async_trait;
 use russh::ChannelMsg;
-use russh_keys::PublicKeyBase64;
+use russh_keys::{key::PublicKey, PublicKeyBase64};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
@@ -152,14 +152,14 @@ impl RelayTunnelClient {
         })
     }
 
-    async fn make_ssh_session(
+    pub(super) async fn make_ssh_session(
         rw: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         host_public_keys: Vec<String>,
     ) -> Result<russh::client::Handle<TunnelClientHandler>, russh::Error> {
         let config = russh::client::Config {
             window_size: 1024 * 1024,
             preferred: russh::Preferred {
-                compression: &["none"],
+                compression: (&[russh::compression::NONE][..]).into(),
                 ..russh::Preferred::DEFAULT
             },
             limits: russh::Limits {
@@ -337,7 +337,7 @@ impl PortConnection {
     }
 
     /// Closes the connection.
-    pub async fn close(mut self) {
+    pub async fn close(self) {
         self.channel.eof().await.ok();
         self.channel.close().await.ok();
     }
@@ -350,7 +350,7 @@ impl PortConnection {
 
 /// AsyncRead + AsyncWrite wrapper for a client port connection.
 /// This is the client-side equivalent of `ForwardedPortRW`.
-pub struct PortConnectionRW(russh::ChannelStream);
+pub struct PortConnectionRW(russh::ChannelStream<russh::client::Msg>);
 
 impl AsyncRead for PortConnectionRW {
     fn poll_read(
@@ -385,12 +385,12 @@ impl AsyncWrite for PortConnectionRW {
 }
 
 /// SSH client handler for the tunnel client connection.
-struct TunnelClientHandler {
+pub(super) struct TunnelClientHandler {
     host_public_keys: Vec<String>,
 }
 
 impl TunnelClientHandler {
-    fn is_server_key_allowed(&self, server_public_key: &russh_keys::key::PublicKey) -> bool {
+    fn is_server_key_allowed(&self, server_public_key: &PublicKey) -> bool {
         let server_public_key = server_public_key.public_key_base64();
         self.host_public_keys
             .iter()
@@ -403,9 +403,9 @@ impl russh::client::Handler for TunnelClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
-        self,
-        server_public_key: &russh_keys::key::PublicKey,
-    ) -> Result<(Self, bool), Self::Error> {
+        &mut self,
+        server_public_key: &PublicKey,
+    ) -> Result<bool, Self::Error> {
         let verified = self.is_server_key_allowed(server_public_key);
         if verified {
             log::debug!("verified relay tunnel host public key");
@@ -415,7 +415,7 @@ impl russh::client::Handler for TunnelClientHandler {
             log::warn!("relay tunnel host public key verification failed");
         }
 
-        Ok((self, verified))
+        Ok(verified)
     }
 }
 
@@ -423,7 +423,7 @@ impl russh::client::Handler for TunnelClientHandler {
 mod tests {
     use super::*;
 
-    fn public_key() -> russh_keys::key::PublicKey {
+    fn public_key() -> PublicKey {
         russh_keys::key::KeyPair::generate_ed25519()
             .unwrap()
             .clone_public_key()

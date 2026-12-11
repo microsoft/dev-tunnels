@@ -21,7 +21,10 @@ use crate::{
 use async_trait::async_trait;
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use russh::{server::Server as ServerTrait, CryptoVec};
-use russh_keys::PublicKeyBase64;
+use russh_keys::{
+    key::{KeyPair, PublicKey, SignatureHash},
+    PublicKeyBase64,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -69,7 +72,7 @@ pub struct RelayTunnelHost {
     ports_tx: watch::Sender<PortMap>,
     ports_rx: watch::Receiver<PortMap>,
     mgmt: TunnelManagementClient,
-    host_keypair: russh_keys::key::KeyPair,
+    host_keypair: KeyPair,
 }
 
 /// Hello friend. You're probably here because you want to change how tunnel
@@ -156,11 +159,7 @@ impl RelayTunnelHost {
             ports_tx,
             ports_rx,
             mgmt,
-            host_keypair: russh_keys::key::KeyPair::generate_rsa(
-                2048,
-                russh_keys::key::SignatureHash::SHA2_512,
-            )
-            .expect("expected to generate rsa keypair"),
+            host_keypair: generate_host_key(),
         }
     }
 
@@ -335,16 +334,19 @@ impl RelayTunnelHost {
         Ok(())
     }
 
-    fn make_ssh_server(keypair: russh_keys::key::KeyPair) -> Server {
+    fn make_ssh_server(keypair: KeyPair) -> Server {
         let keypair_sha2_256 = keypair
-            .with_signature_hash(russh_keys::key::SignatureHash::SHA2_256)
+            .with_signature_hash(SignatureHash::SHA2_256)
             .unwrap_or_else(|| keypair.clone());
         let c = russh::server::Config {
-            connection_timeout: None,
+            inactivity_timeout: None,
             auth_rejection_time: std::time::Duration::from_secs(5),
             keys: vec![keypair_sha2_256, keypair],
             window_size: 1024 * 1024,
-            preferred: russh::Preferred::COMPRESSED,
+            preferred: russh::Preferred {
+                compression: (&[russh::compression::NONE][..]).into(),
+                ..russh::Preferred::DEFAULT
+            },
             limits: russh::Limits {
                 rekey_read_limit: usize::MAX,
                 rekey_time_limit: Duration::MAX,
@@ -374,11 +376,11 @@ impl RelayTunnelHost {
             anonymous: true,
             window_size: 1024 * 1024 * 5,
             preferred: russh::Preferred {
-                kex: &[russh::kex::NONE],
-                key: &[russh_keys::key::NONE],
-                cipher: &[russh::cipher::NONE],
+                kex: (&[russh::kex::NONE][..]).into(),
+                key: (&[russh_keys::key::NONE][..]).into(),
+                cipher: (&[russh::cipher::NONE][..]).into(),
                 mac: russh::Preferred::DEFAULT.mac,
-                compression: &["none"],
+                compression: (&[russh::compression::NONE][..]).into(),
             },
             limits: russh::Limits {
                 rekey_read_limit: 1024 * 1024 * 8,
@@ -488,11 +490,15 @@ impl RelayTunnelHost {
 /// Note: `KeyPair::public_key_base64()` is *not* equivalent — for RSA it
 /// includes the hash variant (e.g. "rsa-sha2-256") in the blob, which would
 /// never match what the client sees on the wire.
-fn encode_host_public_keys(keypair: &russh_keys::key::KeyPair) -> Vec<String> {
-    let public_key = keypair
+fn encode_host_public_keys(keypair: &KeyPair) -> Vec<String> {
+    vec![keypair
         .clone_public_key()
-        .expect("expected to clone host public key");
-    vec![public_key.public_key_base64()]
+        .expect("expected to clone host public key")
+        .public_key_base64()]
+}
+
+fn generate_host_key() -> KeyPair {
+    KeyPair::generate_rsa(2048, SignatureHash::SHA2_512).expect("expected to generate rsa keypair")
 }
 
 /// Type returned in a channel from `add_forwarded_port_raw`, implementing
@@ -553,7 +559,7 @@ pub struct ForwardedPortWriter {
     handle: russh::server::Handle,
     is_write_fut_valid: bool,
     write_len: usize,
-    write_fut: tokio_util::sync::ReusableBoxFuture<'static, Result<(), russh::CryptoVec>>,
+    write_fut: tokio_util::sync::ReusableBoxFuture<'static, Result<(), CryptoVec>>,
 }
 
 /// Makes a future that writes to the russh handle. This general approach was
@@ -561,7 +567,7 @@ pub struct ForwardedPortWriter {
 /// This is just like make_client_write_fut, but for clients (they don't share a trait...)
 async fn make_server_write_fut(
     data: Option<(russh::server::Handle, russh::ChannelId, Vec<u8>)>,
-) -> Result<(), russh::CryptoVec> {
+) -> Result<(), CryptoVec> {
     match data {
         Some((client, id, data)) => client.data(id, CryptoVec::from(data)).await,
         None => unreachable!("this future should not be pollable in this state"),
@@ -875,29 +881,29 @@ impl russh::server::Handler for ServerHandle {
     type Error = russh::Error;
 
     async fn auth_succeeded(
-        mut self,
-        session: russh::server::Session,
-    ) -> Result<(Self, russh::server::Session), Self::Error> {
+        &mut self,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
         if let Some(tx) = self.authed_tx.take() {
             tx.send(()).ok();
         }
-        Ok((self, session))
+        Ok(())
     }
 
     /// Connecting clients will use "none" auth on their channels.
-    async fn auth_none(self, _: &str) -> Result<(Self, russh::server::Auth), Self::Error> {
-        Ok((self, russh::server::Auth::Accept))
+    async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
     }
 
     async fn channel_open_forwarded_tcpip(
-        mut self,
+        &mut self,
         channel: russh::Channel<russh::server::Msg>,
         _host_to_connect: &str,
         port_to_connect: u32,
         _originator_address: &str,
         _originator_port: u32,
-        session: russh::server::Session,
-    ) -> Result<(Self, bool, russh::server::Session), Self::Error> {
+        session: &mut russh::server::Session,
+    ) -> Result<bool, Self::Error> {
         let (sender, receiver) = mpsc::channel(10);
         let txd = self.cnx_tx.send(ForwardedPortConnection {
             port: port_to_connect,
@@ -909,18 +915,18 @@ impl russh::server::Handler for ServerHandle {
             self.channel_senders.insert(channel.id(), sender);
         }
 
-        Ok((self, true, session))
+        Ok(true)
     }
 
     async fn channel_open_direct_tcpip(
-        mut self,
+        &mut self,
         channel: russh::Channel<russh::server::Msg>,
         _host_to_connect: &str,
         port_to_connect: u32,
         _originator_address: &str,
         _originator_port: u32,
-        session: russh::server::Session,
-    ) -> Result<(Self, bool, russh::server::Session), Self::Error> {
+        session: &mut russh::server::Session,
+    ) -> Result<bool, Self::Error> {
         let (sender, receiver) = mpsc::channel(10);
         let txd = self.cnx_tx.send(ForwardedPortConnection {
             port: port_to_connect,
@@ -932,22 +938,22 @@ impl russh::server::Handler for ServerHandle {
             self.channel_senders.insert(channel.id(), sender);
         }
 
-        Ok((self, true, session))
+        Ok(true)
     }
 
     async fn data(
-        mut self,
+        &mut self,
         channel: russh::ChannelId,
         data: &[u8],
-        session: russh::server::Session,
-    ) -> Result<(Self, russh::server::Session), Self::Error> {
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
         let data_vec = data.to_vec();
         if let Some(sender) = self.channel_senders.get(&channel) {
             if sender.send(data_vec).await.is_err() {
                 self.channel_senders.remove(&channel);
             }
         }
-        Ok((self, session))
+        Ok(())
     }
 }
 
@@ -978,10 +984,10 @@ impl russh::client::Handler for Client {
     type Error = russh::Error;
 
     async fn check_server_key(
-        self,
-        _server_public_key: &russh_keys::key::PublicKey,
-    ) -> Result<(Self, bool), Self::Error> {
-        Ok((self, true))
+        &mut self,
+        _server_public_key: &PublicKey,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
     }
 
     fn server_channel_handle_unknown(
@@ -998,24 +1004,24 @@ impl russh::client::Handler for Client {
     }
 
     async fn channel_close(
-        self,
+        &mut self,
         channel: russh::ChannelId,
-        session: russh::client::Session,
-    ) -> Result<(Self, russh::client::Session), Self::Error> {
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
         self.sender.send(ChannelOp::Close(channel)).ok();
-        Ok((self, session))
+        Ok(())
     }
 
     async fn data(
-        self,
+        &mut self,
         channel: russh::ChannelId,
         data: &[u8],
-        session: russh::client::Session,
-    ) -> Result<(Self, russh::client::Session), Self::Error> {
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
         self.sender
             .send(ChannelOp::Data(channel, data.to_vec()))
             .ok();
-        Ok((self, session))
+        Ok(())
     }
 }
 
@@ -1029,7 +1035,7 @@ struct AsyncRWChannel {
 
     is_write_fut_valid: bool,
     write_len: usize,
-    write_fut: tokio_util::sync::ReusableBoxFuture<'static, Result<(), russh::CryptoVec>>,
+    write_fut: tokio_util::sync::ReusableBoxFuture<'static, Result<(), CryptoVec>>,
 }
 
 impl AsyncRWChannel {
@@ -1062,7 +1068,7 @@ async fn make_client_write_fut(
         russh::ChannelId,
         Vec<u8>,
     )>,
-) -> Result<(), russh::CryptoVec> {
+) -> Result<(), CryptoVec> {
     match data {
         Some((client, id, data)) => client.data(id, CryptoVec::from(data)).await,
         None => unreachable!("this future should not be pollable in this state"),
@@ -1183,7 +1189,54 @@ impl std::future::Future for RelayHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use russh_keys::key::{KeyPair, SignatureHash};
+    use crate::connections::relay_tunnel_client::RelayTunnelClient;
+
+    #[tokio::test]
+    async fn forwards_data_over_an_uncompressed_ssh_session() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let host_key = generate_host_key();
+            let advertised = encode_host_public_keys(&host_key);
+            let mut host = RelayTunnelHost::make_ssh_server(host_key);
+            let mut handler = host.new_client(None);
+            let mut forwarded = handler.take_rx().unwrap();
+            let authenticated = handler.take_authed().unwrap();
+            let (server_stream, client_stream) = tokio::io::duplex(64 * 1024);
+            let (server, client) = tokio::join!(
+                russh::server::run_stream(host.config, server_stream, handler),
+                RelayTunnelClient::make_ssh_session(client_stream, advertised),
+            );
+            let server = server.unwrap();
+            let mut client = client.unwrap();
+            assert!(client.authenticate_none("tunnel").await.unwrap());
+            authenticated.await.unwrap();
+            let channel = client
+                .channel_open_direct_tcpip("localhost", 3000, "127.0.0.1", 12345)
+                .await
+                .unwrap();
+            let mut connection = forwarded.recv().await.unwrap();
+            assert_eq!(connection.port, 3000);
+            channel.data(&b"request"[..]).await.unwrap();
+            assert_eq!(connection.recv().await.unwrap(), b"request");
+            connection.send(b"response").await.unwrap();
+            let mut stream = channel.into_stream();
+            let mut response = [0; 8];
+            stream.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"response");
+            client
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await
+                .unwrap();
+            match server.await {
+                Ok(()) => {}
+                // The in-memory peer can close while russh awaits another packet during shutdown.
+                Err(russh::Error::IO(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                Err(error) => panic!("SSH server shutdown failed: {error}"),
+            }
+        })
+        .await
+        .expect("SSH forwarding did not complete");
+    }
 
     /// Regression test for an interop bug where the host advertised RSA
     /// public keys using `KeyPair::public_key_base64()` (which encodes the
@@ -1193,10 +1246,7 @@ mod tests {
     /// connections failed with "Unknown server key".
     #[test]
     fn encodes_rsa_public_key_in_canonical_ssh_wire_form() {
-        // Generate an RSA keypair with a non-default hash variant — this is
-        // what `RelayTunnelHost::new` does (SHA2_512).
-        let keypair =
-            KeyPair::generate_rsa(2048, SignatureHash::SHA2_512).expect("generate rsa keypair");
+        let keypair = generate_host_key();
 
         let advertised = encode_host_public_keys(&keypair);
         assert_eq!(advertised.len(), 1, "expected exactly one host public key");
@@ -1204,10 +1254,7 @@ mod tests {
         // The advertised key must equal the base64 encoding of the
         // corresponding `PublicKey` — this is what `RelayTunnelClient`
         // computes from the server's host key during SSH key exchange.
-        let public_key_b64 = keypair
-            .clone_public_key()
-            .expect("clone public key")
-            .public_key_base64();
+        let public_key_b64 = keypair.clone_public_key().unwrap().public_key_base64();
         assert_eq!(advertised[0], public_key_b64);
     }
 }
