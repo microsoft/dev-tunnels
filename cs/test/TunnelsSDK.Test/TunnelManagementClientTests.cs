@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.DevTunnels.Contracts;
 using Microsoft.DevTunnels.Management;
 using Xunit;
@@ -290,6 +291,119 @@ public class TunnelManagementClientTests
         Assert.NotNull(capturedUri);
         Assert.Equal("cp.app.github.dev", capturedUri.Host);
     }
+
+    [Theory]
+    [InlineData("global.rel.tunnels.api.visualstudio.com", "usw2.rel.tunnels.api.visualstudio.com")]
+    [InlineData("asse.rel.tunnels.ppe.api.visualstudio.com", "usw2.rel.tunnels.ppe.api.visualstudio.com")]
+    [InlineData("global.ci.tunnels.dev.api.visualstudio.com", "usw2.ci.tunnels.dev.api.visualstudio.com")]
+    public async Task FollowsTrustedRegionalRedirectAndResolvesRelativeHop(string serviceHost, string regionHost)
+    {
+        var tunnel = new Tunnel { Name = "test-tunnel", Description = "updated" };
+        var auth = new AuthenticationHeaderValue("Bearer", "test-token");
+        var requests = new List<HttpRequestMessage>();
+        var handler = new MockHttpMessageHandler((message, ct) =>
+        {
+            requests.Add(message);
+            return Task.FromResult(requests.Count switch
+            {
+                1 => RedirectResponse(
+                    new Uri($"https://{regionHost}{message.RequestUri.PathAndQuery}")),
+                2 => RedirectResponse(new Uri("/tunnels/updated", UriKind.Relative)),
+                _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(tunnel) },
+            });
+        });
+        await using var client = new TunnelManagementClient(
+            this.userAgent, () => Task.FromResult(auth), new Uri($"https://{serviceHost}/"), handler);
+        var options = new TunnelRequestOptions
+        {
+            AdditionalHeaders = new Dictionary<string, string> { ["Host"] = serviceHost },
+        };
+
+        var result = await client.UpdateTunnelAsync(tunnel, options, this.timeout);
+
+        Assert.Equal(tunnel.Name, result.Name);
+        Assert.Equal(3, requests.Count);
+        Assert.Equal(regionHost, requests[1].RequestUri.Host);
+        Assert.Equal(new Uri($"https://{regionHost}/tunnels/updated"), requests[2].RequestUri);
+        foreach (var request in requests.Skip(1))
+        {
+            Assert.Equal(HttpMethod.Put, request.Method);
+            Assert.Equal(auth, request.Headers.Authorization);
+            Assert.Null(request.Headers.Host);
+            using var body = JsonDocument.Parse(await request.Content.ReadAsStringAsync(this.timeout));
+            Assert.Equal(tunnel.Description, body.RootElement.GetProperty("description").GetString());
+        }
+    }
+
+    [Theory]
+    [InlineData("https://outside.invalid/tunnels")]
+    [InlineData("http://usw2.rel.tunnels.api.visualstudio.com/tunnels")]
+    [InlineData("https://usw2.rel.tunnels.api.visualstudio.com:8443/tunnels")]
+    [InlineData("https://usw2.rel.tunnels.ppe.api.visualstudio.com/tunnels")]
+    [InlineData("https://forwarding-3000.rel.tunnels.api.visualstudio.com/tunnels")]
+    public async Task StopsAtUntrustedHopAfterTrustedRedirect(string untrustedLocation)
+    {
+        var trustedLocation = new Uri("https://usw2.rel.tunnels.api.visualstudio.com/tunnels/test-tunnel");
+        var rejectedLocation = new Uri(untrustedLocation);
+        var requests = new List<Uri>();
+        var handler = new MockHttpMessageHandler((message, ct) =>
+        {
+            requests.Add(message.RequestUri);
+            return Task.FromResult(requests.Count == 1
+                ? RedirectResponse(trustedLocation)
+                : RedirectResponse(rejectedLocation, HttpStatusCode.PermanentRedirect));
+        });
+        await using var client = new TunnelManagementClient(this.userAgent, httpHandler: handler);
+
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.GetTunnelAsync(new Tunnel { Name = "test-tunnel" }, null, this.timeout));
+
+        Assert.Equal(HttpStatusCode.PermanentRedirect, error.StatusCode);
+        Assert.Equal(rejectedLocation, error.Data["Location"]);
+        Assert.Equal(2, requests.Count);
+        Assert.Equal(trustedLocation, requests[1]);
+    }
+
+    [Theory]
+    [InlineData(false, true, 8443, false)]
+    [InlineData(true, false, 8443, false)]
+    [InlineData(true, true, 443, false)]
+    [InlineData(true, true, 8443, true)]
+    public async Task CustomDomainRequiresExplicitRedirectOrigin(
+        bool trustOrigin, bool followRedirects, int port, bool shouldFollow)
+    {
+        var target = new Uri($"https://region.example.invalid:{port}/tunnels/test-tunnel");
+        var tunnel = new Tunnel { Name = "test-tunnel" };
+        int requests = 0;
+        var handler = new MockHttpMessageHandler((message, ct) => Task.FromResult(++requests == 1
+            ? RedirectResponse(target, HttpStatusCode.Redirect)
+            : new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(tunnel) }));
+        await using var client = TunnelManagementClient.ForCustomDomain(
+            "example.invalid", new[] { this.userAgent }, httpHandler: handler);
+        if (trustOrigin)
+        {
+            client.AdditionalTrustedRedirectOrigins = new[] { new Uri("https://region.example.invalid:8443/") };
+        }
+
+        var options = new TunnelRequestOptions { FollowRedirects = followRedirects };
+        if (shouldFollow)
+        {
+            Assert.Equal(tunnel.Name, (await client.GetTunnelAsync(tunnel, options, this.timeout)).Name);
+            Assert.Equal(2, requests);
+        }
+        else
+        {
+            var error = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                client.GetTunnelAsync(tunnel, options, this.timeout));
+            Assert.Equal(HttpStatusCode.Redirect, error.StatusCode);
+            Assert.Equal(target, error.Data["Location"]);
+            Assert.Equal(1, requests);
+        }
+    }
+
+    private static HttpResponseMessage RedirectResponse(
+        Uri location, HttpStatusCode status = HttpStatusCode.TemporaryRedirect) =>
+        new HttpResponseMessage(status) { Headers = { Location = location } };
 
     [Fact]
     public async Task StandardServiceUriReplacesClusterIdInHostname()
