@@ -43,6 +43,7 @@ use uuid::Uuid;
 
 use super::{
     errors::TunnelError,
+    io::forward_tcp_channel,
     ws::{build_websocket_request, connect_directly, connect_via_proxy, AsyncRWWebSocket},
 };
 
@@ -745,7 +746,7 @@ async fn forward_port_to_tcp(port: u16, mut rx: mpsc::UnboundedReceiver<Forwarde
         }
 
         // unwrap is safe since we know there will be at least one result:
-        let mut stream = match last_result.unwrap() {
+        let stream = match last_result.unwrap() {
             Ok(s) => s,
             Err(e) => {
                 log::info!("Error connecting forwarding to port {}, {}", port, e);
@@ -757,7 +758,7 @@ async fn forward_port_to_tcp(port: u16, mut rx: mpsc::UnboundedReceiver<Forwarde
         log::debug!("Forwarded connection to port {}", port);
 
         tokio::spawn(async move {
-            if let Err(e) = tokio::io::copy_bidirectional(&mut conn.into_rw(), &mut stream).await {
+            if let Err(e) = forward_tcp_channel(stream, conn.channel).await {
                 log::debug!(
                     "Error forwarding local TCP connection on port {}: {}",
                     port,

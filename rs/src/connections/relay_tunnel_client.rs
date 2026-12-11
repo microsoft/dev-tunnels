@@ -24,6 +24,7 @@ use tokio::{
 
 use super::{
     errors::TunnelError,
+    io::forward_tcp_channel,
     ws::{build_websocket_request, connect_directly, connect_via_proxy, AsyncRWWebSocket},
 };
 
@@ -267,7 +268,7 @@ impl ClientRelayHandle {
 
 /// Relays data between a local TCP stream and a tunnel channel.
 pub(super) async fn relay_tcp_to_channel(
-    mut stream: tokio::net::TcpStream,
+    stream: tokio::net::TcpStream,
     session: &russh::client::Handle<TunnelClientHandler>,
     port: u16,
 ) -> Result<(), io::Error> {
@@ -275,8 +276,7 @@ pub(super) async fn relay_tcp_to_channel(
         .channel_open_direct_tcpip("127.0.0.1", port as u32, "127.0.0.1", 0)
         .await
         .map_err(|e| io::Error::other(format!("failed to open channel: {}", e)))?;
-    tokio::io::copy_bidirectional(&mut stream, &mut channel.into_stream()).await?;
-    Ok(())
+    forward_tcp_channel(stream, channel).await
 }
 
 /// A connection to a forwarded port on the tunnel host. This is the
