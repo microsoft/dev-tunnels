@@ -563,6 +563,9 @@ impl AsyncWrite for ForwardedPortWriter {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, io::Error>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         Pin::new(&mut self.0).poll_write(cx, buf)
     }
 
@@ -1024,7 +1027,9 @@ impl std::future::Future for RelayHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connections::relay_tunnel_client::{relay_tcp_to_channel, RelayTunnelClient};
+    use crate::connections::relay_tunnel_client::{
+        relay_tcp_to_channel, PortConnection, RelayTunnelClient,
+    };
     use tokio::{io::AsyncReadExt, net::TcpListener};
 
     #[tokio::test]
@@ -1191,7 +1196,8 @@ mod tests {
             let connection = forwarded.recv().await.unwrap();
             assert_eq!(connection.port, 3000);
             let mut host_stream = connection.into_rw();
-            let mut client_stream = channel.into_stream();
+            let mut client_stream = PortConnection::new(channel).into_rw();
+            assert_eq!(client_stream.write(&[]).await.unwrap(), 0);
             let request = vec![b'a'; 1024 * 1024];
             let mut received = vec![0; request.len()];
             let (write, read) = tokio::join!(
@@ -1201,6 +1207,7 @@ mod tests {
             write.unwrap();
             read.unwrap();
             assert_eq!(received, request);
+            assert_eq!(host_stream.write(&[]).await.unwrap(), 0);
             host_stream.write_all(b"response").await.unwrap();
             host_stream.shutdown().await.unwrap();
             let mut response = Vec::new();

@@ -200,7 +200,7 @@ impl ClientRelayHandle {
             .channel_open_direct_tcpip("127.0.0.1", port as u32, "127.0.0.1", 0)
             .await
             .map_err(TunnelError::TunnelRelayDisconnected)?;
-        Ok(PortConnection { channel })
+        Ok(PortConnection::new(channel))
     }
 
     /// Opens a local TCP listener that forwards connections to the specified
@@ -286,6 +286,10 @@ pub struct PortConnection {
 }
 
 impl PortConnection {
+    pub(super) fn new(channel: russh::Channel<russh::client::Msg>) -> Self {
+        Self { channel }
+    }
+
     /// Sends data on the connection.
     pub async fn send(&mut self, d: &[u8]) -> Result<(), TunnelError> {
         self.channel.data(d).await.map_err(|e| e.into())
@@ -335,6 +339,9 @@ impl AsyncWrite for PortConnectionRW {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, io::Error>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         Pin::new(&mut self.0).poll_write(cx, buf)
     }
     fn poll_flush(
