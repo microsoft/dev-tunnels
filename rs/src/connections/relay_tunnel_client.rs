@@ -11,9 +11,11 @@ use std::{
 };
 
 use crate::{contracts::TunnelEndpoint, management::TunnelManagementClient};
-use async_trait::async_trait;
-use russh::ChannelMsg;
-use russh_keys::{key::PublicKey, PublicKeyBase64};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use russh::{
+    keys::{PublicKey, PublicKeyOrCertificate},
+    ChannelMsg,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
@@ -136,7 +138,7 @@ impl RelayTunnelClient {
             .await
             .map_err(TunnelError::TunnelRelayDisconnected)?;
 
-        if !authed {
+        if !authed.success() {
             return Err(TunnelError::TunnelRelayDisconnected(
                 russh::Error::NotAuthenticated,
             ));
@@ -159,7 +161,12 @@ impl RelayTunnelClient {
         let config = russh::client::Config {
             window_size: 1024 * 1024,
             preferred: russh::Preferred {
-                compression: (&[russh::compression::NONE][..]).into(),
+                compression: (&[
+                    russh::compression::ZLIB,
+                    russh::compression::ZLIB_LEGACY,
+                    russh::compression::NONE,
+                ][..])
+                    .into(),
                 ..russh::Preferred::DEFAULT
             },
             limits: russh::Limits {
@@ -391,22 +398,27 @@ pub(super) struct TunnelClientHandler {
 
 impl TunnelClientHandler {
     fn is_server_key_allowed(&self, server_public_key: &PublicKey) -> bool {
-        let server_public_key = server_public_key.public_key_base64();
+        let Ok(server_public_key) = server_public_key.to_bytes() else {
+            return false;
+        };
+        let server_public_key = STANDARD.encode(server_public_key);
         self.host_public_keys
             .iter()
             .any(|host_public_key| host_public_key == &server_public_key)
     }
 }
 
-#[async_trait]
 impl russh::client::Handler for TunnelClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let verified = self.is_server_key_allowed(server_public_key);
+        let verified = match server_public_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => self.is_server_key_allowed(key),
+            PublicKeyOrCertificate::Certificate(_) => false,
+        };
         if verified {
             log::debug!("verified relay tunnel host public key");
         } else if self.host_public_keys.is_empty() {
@@ -424,17 +436,17 @@ mod tests {
     use super::*;
 
     fn public_key() -> PublicKey {
-        russh_keys::key::KeyPair::generate_ed25519()
+        russh::keys::PrivateKey::random(&mut rand_ssh::rng(), russh::keys::Algorithm::Ed25519)
             .unwrap()
-            .clone_public_key()
-            .unwrap()
+            .public_key()
+            .clone()
     }
 
     #[test]
     fn allows_expected_server_key() {
         let key = public_key();
         let handler = TunnelClientHandler {
-            host_public_keys: vec![key.public_key_base64()],
+            host_public_keys: vec![STANDARD.encode(key.to_bytes().unwrap())],
         };
 
         assert!(handler.is_server_key_allowed(&key));
@@ -455,7 +467,7 @@ mod tests {
         let expected_key = public_key();
         let actual_key = public_key();
         let handler = TunnelClientHandler {
-            host_public_keys: vec![expected_key.public_key_base64()],
+            host_public_keys: vec![STANDARD.encode(expected_key.to_bytes().unwrap())],
         };
 
         assert!(!handler.is_server_key_allowed(&actual_key));
