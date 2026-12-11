@@ -58,9 +58,9 @@ namespace Microsoft.DevTunnels.Management
         /// automatically followed.
         /// </summary>
         /// <remarks>
-        /// The default is true. If false, a redirect response will cause a
-        /// <see cref="HttpRequestException"/> to be thrown, with the redirect target location
-        /// in the exception data.
+        /// The default is true, but only trusted redirects are followed. If false or the target
+        /// is not trusted, a redirect response will cause a <see cref="HttpRequestException"/>
+        /// to be thrown, with the redirect target location in the exception data.
         /// <para/>
         /// The tunnel service often redirects requests to the "home" cluster of the requested
         /// tunnel, when necessary to fulfill the request.

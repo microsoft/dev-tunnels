@@ -102,6 +102,7 @@ namespace Microsoft.DevTunnels.Management
             TunnelUserAgent.GetUserAgent(typeof(TunnelManagementClient).Assembly, "Dev-Tunnels-Service-CSharp-SDK")!;
 
         private readonly HttpClient httpClient;
+        private readonly FollowRedirectsHttpHandler redirectHandler;
         private readonly Func<Task<AuthenticationHeaderValue?>> userTokenCallback;
         private readonly bool isCustomDomain;
 
@@ -241,12 +242,10 @@ namespace Microsoft.DevTunnels.Management
             this.isCustomDomain = tunnelServiceUri.Host.StartsWith("cp.");
 
             // The `SocketsHttpHandler` or `HttpClientHandler` automatic redirection is disabled
-            // because they do not keep the Authorization header when redirecting. This handler
-            // will keep all headers when redirecting, and also supports switching the behavior
-            // per-request.
-            httpHandler = new FollowRedirectsHttpHandler(httpHandler);
+            // because trusted regional redirects need to preserve the authorization header.
+            this.redirectHandler = new FollowRedirectsHttpHandler(httpHandler, tunnelServiceUri);
 
-            this.httpClient = new HttpClient(httpHandler, disposeHandler: false)
+            this.httpClient = new HttpClient(this.redirectHandler, disposeHandler: false)
             {
                 BaseAddress = tunnelServiceUri,
             };
@@ -332,6 +331,21 @@ namespace Microsoft.DevTunnels.Management
         /// Gets or sets additional headers that are added to every request.
         /// </summary>
         public IEnumerable<KeyValuePair<string, string>>? AdditionalRequestHeaders { get; set; }
+
+        /// <summary>
+        /// Gets or sets additional HTTPS origins trusted to receive redirected management requests.
+        /// </summary>
+        /// <remarks>
+        /// Same-origin redirects and HTTPS redirects within a built-in service environment are
+        /// allowed by default. For custom deployments, add exact HTTPS origins (scheme, host, and
+        /// optional port, with no path, query, or fragment). Only add origins authorized to
+        /// receive the request headers, credentials, and body. HTTPS downgrades are never followed.
+        /// </remarks>
+        public IReadOnlyCollection<Uri> AdditionalTrustedRedirectOrigins
+        {
+            get => this.redirectHandler.AdditionalTrustedRedirectOrigins;
+            set => this.redirectHandler.AdditionalTrustedRedirectOrigins = value;
+        }
 
         private ProductInfoHeaderValue[] UserAgents { get; }
 
@@ -812,10 +826,7 @@ namespace Microsoft.DevTunnels.Management
 
                     case HttpStatusCode.Redirect:
                     case HttpStatusCode.RedirectKeepVerb:
-                        // Add the redirect location to the exception data.
-                        // Normally the HTTP client should automatically follow redirects,
-                        // but this allows tests to validate the service's redirection behavior
-                        // when client auto redirection is disabled.
+                    case HttpStatusCode.PermanentRedirect:
                         hrex.Data["Location"] = response.Headers.Location;
                         throw;
 
