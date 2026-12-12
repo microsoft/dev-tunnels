@@ -713,7 +713,7 @@ impl Server {
                     result = forward_ports => result,
                 }
             };
-            // Overflow must drop the inner session even if its own channel queue is blocked.
+            // Drop the inner session when the pump stops, even if its channel queue is blocked.
             Abortable::new(serve, abort).await.unwrap_or(Ok(()))
         })
     }
@@ -928,8 +928,8 @@ impl RelayClientStream {
             };
             if let Err(e) = result {
                 log::debug!("Closing relay client channel {}: {}", id, e);
-                abort_session.abort();
             }
+            abort_session.abort();
             drop(messages);
             channel.close().await.ok();
         });
@@ -1105,7 +1105,12 @@ mod tests {
                 .await
                 .expect("relay did not open a v1 client channel");
             assert!(stalled.abort.handle().is_aborted());
-            let (mut reader, mut writer) = tokio::io::split(channel.stream);
+            let RelayClientStream {
+                stream,
+                abort,
+                _stream_alive,
+            } = channel;
+            let (mut reader, mut writer) = tokio::io::split(stream);
             // Cross the relay's configured rekey limit while sending and receiving.
             let payload = vec![0x5a; 9 * 1024 * 1024];
             let mut response = vec![0; payload.len()];
@@ -1116,6 +1121,13 @@ mod tests {
             assert_eq!(payload, response);
             writer.shutdown().await.unwrap();
             assert!(fixture.wait().await.unwrap().success());
+            assert!(tokio::time::timeout(
+                Duration::from_secs(5),
+                Abortable::new(std::future::pending::<()>(), abort),
+            )
+            .await
+            .expect("relay shutdown did not cancel the inner session")
+            .is_err());
             drop(stalled);
             drop(session);
         })
