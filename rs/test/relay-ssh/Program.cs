@@ -133,6 +133,13 @@ static async Task RunRelayAsync(Stream transport, TraceSource trace, Cancellatio
         await closed.Task.WaitAsync(cancellation);
     }
 
+    using (var closing = await relay.OpenChannelAsync(
+        new ChannelOpenMessage { ChannelType = "client-ssh-session-stream" }, null, cancellation))
+    {
+        await closing.SendAsync(Microsoft.DevTunnels.Ssh.Buffer.From("final request"u8.ToArray()), cancellation);
+        await closing.CloseAsync(cancellation);
+    }
+
     var channel = await relay.OpenChannelAsync(
         new ChannelOpenMessage { ChannelType = "client-ssh-session-stream" }, null, cancellation);
     await using var stream = new SshStream(channel);

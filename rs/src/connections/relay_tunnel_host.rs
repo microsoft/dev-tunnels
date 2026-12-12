@@ -59,6 +59,7 @@ const HOST_ID_HEADER_NAME: &str = "X-Tunnels-Host-Process-Id";
 const ENCRYPTED_HOST_PROTOCOL: &str = "tunnel-relay-host-v1-ssh";
 const CLIENT_STREAM_CHANNEL: &str = "client-ssh-session-stream";
 const RELAY_CHANNEL_WINDOW: u32 = 5 * 1024 * 1024;
+const RELAY_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The RelayTunnelHost can host connections via the tunneling service. After
 /// creating it, you will generally want to run `connect()` to create a new
@@ -713,7 +714,7 @@ impl Server {
                     result = forward_ports => result,
                 }
             };
-            // Drop the inner session when the pump stops, even if its channel queue is blocked.
+            // Cancel the inner session if it cannot finish draining or the pump fails.
             Abortable::new(serve, abort).await.unwrap_or(Ok(()))
         })
     }
@@ -875,6 +876,11 @@ struct RelayClientStream {
     _stream_alive: oneshot::Sender<()>,
 }
 
+enum RelayPumpExit {
+    PeerClose,
+    Stop,
+}
+
 impl RelayClientStream {
     fn new(channel: russh::Channel<russh::client::Msg>) -> Self {
         let (stream, transport) = tokio::io::duplex(RELAY_CHANNEL_WINDOW as usize);
@@ -883,8 +889,8 @@ impl RelayClientStream {
         tokio::spawn(async move {
             let id = channel.id();
             let (mut messages, channel) = channel.split();
+            let (mut from_inner, mut to_inner) = tokio::io::split(transport);
             let result = {
-                let (mut from_inner, mut to_inner) = tokio::io::split(transport);
                 let mut writer = std::pin::pin!(channel.make_writer());
                 let incoming = async {
                     let mut received_eof = false;
@@ -908,29 +914,52 @@ impl RelayClientStream {
                                 received_eof = true;
                                 to_inner.shutdown().await?;
                             }
-                            ChannelMsg::Close => break,
+                            ChannelMsg::Close => return Ok(RelayPumpExit::PeerClose),
                             _ => {}
                         }
                     }
-                    Ok(())
+                    Ok(RelayPumpExit::Stop)
                 };
                 let outgoing = async {
                     tokio::io::copy(&mut from_inner, &mut writer).await?;
                     writer.shutdown().await?;
                     // An inner write EOF does not stop the incoming direction.
-                    std::future::pending::<io::Result<()>>().await
+                    std::future::pending().await
                 };
                 tokio::select! {
                     result = incoming => result,
                     result = outgoing => result,
-                    _ = &mut stream_dropped => Ok(()),
+                    _ = &mut stream_dropped => Ok(RelayPumpExit::Stop),
                 }
             };
-            if let Err(e) = result {
+            drop(messages);
+            let stopped = match result {
+                Ok(RelayPumpExit::PeerClose) => {
+                    // Finish delivering buffered input. Discard output so inner SSH writes
+                    // (including window updates) cannot stall the drain on a closed channel.
+                    let drain = async {
+                        to_inner.shutdown().await?;
+                        tokio::io::copy(&mut from_inner, &mut tokio::io::sink()).await?;
+                        let _ = stream_dropped.await;
+                        Ok(())
+                    };
+                    tokio::time::timeout(RELAY_CLOSE_DRAIN_TIMEOUT, drain)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "relay client did not drain",
+                            ))
+                        })
+                }
+                Ok(RelayPumpExit::Stop) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = stopped {
                 log::debug!("Closing relay client channel {}: {}", id, e);
             }
             abort_session.abort();
-            drop(messages);
+            drop((from_inner, to_inner));
             channel.close().await.ok();
         });
         Self {
@@ -1125,11 +1154,30 @@ mod tests {
                 .recv()
                 .await
                 .expect("relay did not open stalled channel");
+            let closing = channels
+                .recv()
+                .await
+                .expect("relay did not open the channel that closes after sending");
             let channel = channels
                 .recv()
                 .await
                 .expect("relay did not open a v1 client channel");
             assert!(stalled.abort.handle().is_aborted());
+            let RelayClientStream {
+                stream: mut closing_stream,
+                abort: closing_abort,
+                _stream_alive: closing_alive,
+            } = closing;
+            let mut final_request = Vec::new();
+            Abortable::new(
+                closing_stream.read_to_end(&mut final_request),
+                closing_abort,
+            )
+            .await
+            .expect("relay cancelled the inner session before its input drained")
+            .unwrap();
+            assert_eq!(final_request, b"final request");
+            drop((closing_stream, closing_alive));
             let RelayClientStream {
                 stream,
                 abort,
@@ -1147,7 +1195,7 @@ mod tests {
             writer.shutdown().await.unwrap();
             assert!(fixture.wait().await.unwrap().success());
             assert!(tokio::time::timeout(
-                Duration::from_secs(5),
+                RELAY_CLOSE_DRAIN_TIMEOUT * 2,
                 Abortable::new(std::future::pending::<()>(), abort),
             )
             .await
