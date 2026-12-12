@@ -10,9 +10,9 @@ We then have some end-to-end tests in the management client. These can be execut
 
 ## Relay host compatibility
 
-Rust hosts require a relay that supports the `tunnel-relay-host-v1-ssh` WebSocket subprotocol over TLS. Deploy relay support before releasing the updated SDK. The client-facing protocol remains v1.
+Rust hosts require a relay that supports the `tunnel-relay-host-v1-ssh` WebSocket subprotocol over TLS. The client-facing protocol remains v1. Before releasing the updated SDK, deploy relay support to the target environments and verify that a Rust host connects and a v1 client can forward traffic through it.
 
-Run `cargo test --locked --features connections encrypted_outer_ssh -- --ignored` from `rs/` to test encrypted SSH and the relay-opened v1 client channel against Microsoft SSH on loopback. This test requires the .NET 10 SDK but no tunnel or service credentials.
+The Rust workflow tests the host subprotocol upgrade over TLS, encrypted SSH, and the relay-opened v1 client channel against a loopback Microsoft SSH fixture. Run it locally from `rs/` with `cargo test --locked --features connections --lib encrypted_outer_ssh -- --ignored`. It requires the .NET 10 SDK but no tunnel or service credentials. It does not verify a deployed relay.
 
 ## Code Style and Formatting
 

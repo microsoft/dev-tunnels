@@ -1066,7 +1066,7 @@ mod tests {
 
     // Run with: cargo test --features connections encrypted_outer_ssh -- --ignored
     #[tokio::test]
-    #[ignore = "requires the .NET 10 SDK for the independent relay fixture"]
+    #[ignore = "requires the .NET 10 SDK for the independent TLS relay fixture"]
     async fn encrypted_outer_ssh_opens_and_forwards_the_v1_channel() {
         tokio::time::timeout(Duration::from_secs(120), async {
             let project = concat!(
@@ -1080,20 +1080,45 @@ mod tests {
                 .spawn()
                 .unwrap();
             let mut output = tokio::io::BufReader::new(fixture.stdout.take().unwrap()).lines();
+            let mut ca = None;
             let port = loop {
                 let line = output
                     .next_line()
                     .await
                     .unwrap()
                     .expect("relay fixture exited before listening");
-                if let Some(port) = line.strip_prefix("PORT=") {
+                if let Some(der) = line.strip_prefix("CA=") {
+                    ca = Some(STANDARD.decode(der).unwrap());
+                } else if let Some(port) = line.strip_prefix("PORT=") {
                     break port.parse::<u16>().unwrap();
+                } else {
+                    eprintln!("{line}");
                 }
-                eprintln!("{line}");
             };
-            let transport = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-                .await
+            let ca = native_tls::Certificate::from_der(&ca.expect("missing TLS test CA")).unwrap();
+            let connector = native_tls::TlsConnector::builder()
+                .disable_built_in_roots(true)
+                .add_root_certificate(ca)
+                .build()
                 .unwrap();
+            let request = build_host_websocket_request(
+                &format!("wss://localhost:{port}/relay"),
+                &[("Authorization", "tunnel loopback-test")],
+            )
+            .unwrap();
+            let (websocket, _) = tokio_tungstenite::connect_async_tls_with_config(
+                request,
+                None,
+                false,
+                Some(tokio_tungstenite::Connector::NativeTls(connector)),
+            )
+            .await
+            .unwrap();
+            let transport = AsyncRWWebSocket::new(super::super::ws::AsyncRWWebSocketOptions {
+                websocket,
+                ping_interval: Duration::from_secs(60),
+                ping_timeout: Duration::from_secs(10),
+            });
             let (session, mut channels) =
                 RelayTunnelHost::make_ssh_client(transport).await.unwrap();
             let stalled = channels

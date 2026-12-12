@@ -2818,6 +2818,7 @@ dependencies = [
  "hyper-util",
  "jiff",
  "log",
+ "native-tls",
  "opentelemetry",
  "os_info",
  "percent-encoding",

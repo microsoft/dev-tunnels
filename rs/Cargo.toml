@@ -30,6 +30,7 @@ winreg = "0.8"
 percent-encoding = "2.3"
 
 [dev-dependencies]
+native-tls = "0.2"
 tokio = { version = "1.20", features = ["full"] }
 rand = "0.9"
 regex = "1"
