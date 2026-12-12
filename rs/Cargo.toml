@@ -10,17 +10,16 @@ reqwest = { version = "0.13", default-features = false, features = ["charset", "
 url = "2"
 opentelemetry = { version = "0.20", features = ["trace"], optional = true }
 serde_json = "1"
-async-trait = { version = "0.1", optional = true }
+base64 = { version = "0.22", optional = true }
 thiserror = "1.0"
 log = "0.4"
 tokio = { version = "1.20", features = ["macros", "io-util", "time"], optional = true }
-tokio-util = { version = "0.7", optional = true }
 tokio-tungstenite = { version = "0.29", optional = true, features = ["native-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
 uuid = { version = "1.4", features = ["v4"], optional = true }
 rand = "0.9.4"
-russh = { version = "0.37.1", default-features = false, features = ["openssl", "flate2"], optional = true }
-russh-keys = { version = "0.37.1", default-features = false, features = ["openssl"], optional = true }
+rand-ssh = { package = "rand", version = "0.10", optional = true }
+russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "flate2"], optional = true }
 hyper = { version = "1.9", optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
@@ -31,6 +30,7 @@ winreg = "0.8"
 percent-encoding = "2.3"
 
 [dev-dependencies]
+native-tls = "0.2"
 tokio = { version = "1.20", features = ["full"] }
 rand = "0.9"
 regex = "1"
@@ -40,9 +40,8 @@ default = ["reqwest/default-tls"]
 end_to_end = []
 instrumentation = ["dep:opentelemetry"]
 connections = [
-  "dep:async-trait",
+  "dep:base64",
   "dep:tokio",
-  "dep:tokio-util",
   "dep:futures-util",
   "dep:hyper",
   "dep:http-body-util",
@@ -50,11 +49,9 @@ connections = [
   "dep:tokio-tungstenite",
   "dep:uuid",
   "dep:russh",
-  "dep:russh-keys",
+  "dep:rand-ssh",
 ]
 vendored-openssl = [
   "reqwest/native-tls-vendored",
   "tokio-tungstenite?/native-tls-vendored",
-  "russh?/vendored-openssl",
-  "russh-keys?/vendored-openssl"
 ]

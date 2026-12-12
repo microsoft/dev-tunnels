@@ -11,17 +11,20 @@ use std::{
 };
 
 use crate::{contracts::TunnelEndpoint, management::TunnelManagementClient};
-use async_trait::async_trait;
-use russh::ChannelMsg;
-use russh_keys::PublicKeyBase64;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use russh::{
+    keys::{PublicKey, PublicKeyOrCertificate},
+    ChannelMsg,
+};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     net::TcpListener,
     sync::watch,
 };
 
 use super::{
     errors::TunnelError,
+    io::forward_tcp_channel,
     ws::{build_websocket_request, connect_directly, connect_via_proxy, AsyncRWWebSocket},
 };
 
@@ -136,7 +139,7 @@ impl RelayTunnelClient {
             .await
             .map_err(TunnelError::TunnelRelayDisconnected)?;
 
-        if !authed {
+        if !authed.success() {
             return Err(TunnelError::TunnelRelayDisconnected(
                 russh::Error::NotAuthenticated,
             ));
@@ -152,14 +155,19 @@ impl RelayTunnelClient {
         })
     }
 
-    async fn make_ssh_session(
+    pub(super) async fn make_ssh_session(
         rw: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         host_public_keys: Vec<String>,
     ) -> Result<russh::client::Handle<TunnelClientHandler>, russh::Error> {
         let config = russh::client::Config {
             window_size: 1024 * 1024,
             preferred: russh::Preferred {
-                compression: &["none"],
+                compression: (&[
+                    russh::compression::ZLIB,
+                    russh::compression::ZLIB_LEGACY,
+                    russh::compression::NONE,
+                ][..])
+                    .into(),
                 ..russh::Preferred::DEFAULT
             },
             limits: russh::Limits {
@@ -193,7 +201,7 @@ impl ClientRelayHandle {
             .channel_open_direct_tcpip("127.0.0.1", port as u32, "127.0.0.1", 0)
             .await
             .map_err(TunnelError::TunnelRelayDisconnected)?;
-        Ok(PortConnection { channel })
+        Ok(PortConnection::new(channel))
     }
 
     /// Opens a local TCP listener that forwards connections to the specified
@@ -259,8 +267,8 @@ impl ClientRelayHandle {
 }
 
 /// Relays data between a local TCP stream and a tunnel channel.
-async fn relay_tcp_to_channel(
-    mut stream: tokio::net::TcpStream,
+pub(super) async fn relay_tcp_to_channel(
+    stream: tokio::net::TcpStream,
     session: &russh::client::Handle<TunnelClientHandler>,
     port: u16,
 ) -> Result<(), io::Error> {
@@ -268,48 +276,7 @@ async fn relay_tcp_to_channel(
         .channel_open_direct_tcpip("127.0.0.1", port as u32, "127.0.0.1", 0)
         .await
         .map_err(|e| io::Error::other(format!("failed to open channel: {}", e)))?;
-    let mut conn = PortConnection { channel };
-
-    let mut read_buf = vec![0u8; 1024 * 64].into_boxed_slice();
-    loop {
-        tokio::select! {
-            n = stream.read(&mut read_buf) => match n {
-                Ok(0) => {
-                    log::debug!("EOF from local TCP stream on port {}", port);
-                    conn.close().await;
-                    break;
-                }
-                Ok(n) => {
-                    if conn.send(&read_buf[..n]).await.is_err() {
-                        log::debug!("channel closed while writing on port {}", port);
-                        stream.shutdown().await.ok();
-                        break;
-                    }
-                }
-                Err(e) => {
-                    log::debug!("error reading from local TCP on port {}: {}", port, e);
-                    conn.close().await;
-                    break;
-                }
-            },
-            data = conn.recv() => match data {
-                Some(data) => {
-                    if let Err(e) = stream.write_all(&data).await {
-                        log::debug!("error writing to local TCP on port {}: {}", port, e);
-                        conn.close().await;
-                        break;
-                    }
-                }
-                None => {
-                    log::debug!("channel closed on port {}", port);
-                    stream.shutdown().await.ok();
-                    break;
-                }
-            },
-        }
-    }
-
-    Ok(())
+    forward_tcp_channel(stream, channel).await
 }
 
 /// A connection to a forwarded port on the tunnel host. This is the
@@ -319,12 +286,16 @@ pub struct PortConnection {
 }
 
 impl PortConnection {
+    pub(super) fn new(channel: russh::Channel<russh::client::Msg>) -> Self {
+        Self { channel }
+    }
+
     /// Sends data on the connection.
     pub async fn send(&mut self, d: &[u8]) -> Result<(), TunnelError> {
         self.channel.data(d).await.map_err(|e| e.into())
     }
 
-    /// Receives data from the connection, returning None when it's closed.
+    /// Receives data from the connection, returning None when the peer stops sending.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
         loop {
             match self.channel.wait().await {
@@ -337,7 +308,7 @@ impl PortConnection {
     }
 
     /// Closes the connection.
-    pub async fn close(mut self) {
+    pub async fn close(self) {
         self.channel.eof().await.ok();
         self.channel.close().await.ok();
     }
@@ -350,7 +321,7 @@ impl PortConnection {
 
 /// AsyncRead + AsyncWrite wrapper for a client port connection.
 /// This is the client-side equivalent of `ForwardedPortRW`.
-pub struct PortConnectionRW(russh::ChannelStream);
+pub struct PortConnectionRW(russh::ChannelStream<russh::client::Msg>);
 
 impl AsyncRead for PortConnectionRW {
     fn poll_read(
@@ -368,6 +339,9 @@ impl AsyncWrite for PortConnectionRW {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, io::Error>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         Pin::new(&mut self.0).poll_write(cx, buf)
     }
     fn poll_flush(
@@ -385,28 +359,33 @@ impl AsyncWrite for PortConnectionRW {
 }
 
 /// SSH client handler for the tunnel client connection.
-struct TunnelClientHandler {
+pub(super) struct TunnelClientHandler {
     host_public_keys: Vec<String>,
 }
 
 impl TunnelClientHandler {
-    fn is_server_key_allowed(&self, server_public_key: &russh_keys::key::PublicKey) -> bool {
-        let server_public_key = server_public_key.public_key_base64();
+    fn is_server_key_allowed(&self, server_public_key: &PublicKey) -> bool {
+        let Ok(server_public_key) = server_public_key.to_bytes() else {
+            return false;
+        };
+        let server_public_key = STANDARD.encode(server_public_key);
         self.host_public_keys
             .iter()
             .any(|host_public_key| host_public_key == &server_public_key)
     }
 }
 
-#[async_trait]
 impl russh::client::Handler for TunnelClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
-        self,
-        server_public_key: &russh_keys::key::PublicKey,
-    ) -> Result<(Self, bool), Self::Error> {
-        let verified = self.is_server_key_allowed(server_public_key);
+        &mut self,
+        server_public_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let verified = match server_public_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => self.is_server_key_allowed(key),
+            PublicKeyOrCertificate::Certificate(_) => false,
+        };
         if verified {
             log::debug!("verified relay tunnel host public key");
         } else if self.host_public_keys.is_empty() {
@@ -415,7 +394,7 @@ impl russh::client::Handler for TunnelClientHandler {
             log::warn!("relay tunnel host public key verification failed");
         }
 
-        Ok((self, verified))
+        Ok(verified)
     }
 }
 
@@ -423,18 +402,18 @@ impl russh::client::Handler for TunnelClientHandler {
 mod tests {
     use super::*;
 
-    fn public_key() -> russh_keys::key::PublicKey {
-        russh_keys::key::KeyPair::generate_ed25519()
+    fn public_key() -> PublicKey {
+        russh::keys::PrivateKey::random(&mut rand_ssh::rng(), russh::keys::Algorithm::Ed25519)
             .unwrap()
-            .clone_public_key()
-            .unwrap()
+            .public_key()
+            .clone()
     }
 
     #[test]
     fn allows_expected_server_key() {
         let key = public_key();
         let handler = TunnelClientHandler {
-            host_public_keys: vec![key.public_key_base64()],
+            host_public_keys: vec![STANDARD.encode(key.to_bytes().unwrap())],
         };
 
         assert!(handler.is_server_key_allowed(&key));
@@ -455,7 +434,7 @@ mod tests {
         let expected_key = public_key();
         let actual_key = public_key();
         let handler = TunnelClientHandler {
-            host_public_keys: vec![expected_key.public_key_base64()],
+            host_public_keys: vec![STANDARD.encode(expected_key.to_bytes().unwrap())],
         };
 
         assert!(!handler.is_server_key_allowed(&actual_key));

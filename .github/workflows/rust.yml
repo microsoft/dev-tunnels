@@ -20,4 +20,9 @@ jobs:
       run: cargo build --features connections --verbose --manifest-path=rs/Cargo.toml
     - name: Run tests
       run: cargo test --features connections --verbose --manifest-path=rs/Cargo.toml
+    - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+      with:
+        dotnet-version: '10.0.x'
+    - name: Test encrypted relay interoperability over TLS WebSocket
+      run: cargo test --locked --features connections --manifest-path=rs/Cargo.toml --lib encrypted_outer_ssh -- --ignored
 

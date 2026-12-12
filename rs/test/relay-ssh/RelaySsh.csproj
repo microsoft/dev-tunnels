@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.DevTunnels.Connections" Version="1.3.85" />
+    <PackageReference Include="Microsoft.DevTunnels.Ssh" Version="3.12.42" />
+  </ItemGroup>
+</Project>

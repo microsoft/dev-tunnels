@@ -8,6 +8,12 @@ dotnet build --no-incremental
 
 We then have some end-to-end tests in the management client. These can be executed by first setting a the `TUNNEL_TEST_CLIENT_ID` to some valid AAD app ID, and then running `cargo test --features end_to_end -- --nocapture`. The first time you run the tests, you will be prompted to log in with device code authentication.
 
+## Relay host compatibility
+
+Rust hosts require a relay that supports the `tunnel-relay-host-v1-ssh` WebSocket subprotocol over TLS. The client-facing protocol remains v1. Before releasing the updated SDK, deploy relay support to the target environments and verify that a Rust host connects and a v1 client can forward traffic through it.
+
+The Rust workflow tests the host subprotocol upgrade over TLS, encrypted SSH, and the relay-opened v1 client channel against a loopback Microsoft SSH fixture. Run it locally from `rs/` with `cargo test --locked --features connections --lib encrypted_outer_ssh -- --ignored`. It requires the .NET 10 SDK but no tunnel or service credentials. It does not verify a deployed relay.
+
 ## Code Style and Formatting
 
 Before checking in, please run `cargo fmt` to format your changes (or use an IDE with a Rust analyzer to format your files).
