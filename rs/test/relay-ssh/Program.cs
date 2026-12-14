@@ -121,8 +121,8 @@ static async Task RunRelayAsync(
     }
 
     await forwarding.WaitForForwardedPortAsync(port, cancellation);
-    using (var forwarded = await forwarding.ConnectToForwardedPortAsync(port, cancellation)
-        ?? throw new IOException("The SDK did not return a forwarded stream."))
+    using (var forwarded = await forwarding.ConnectToForwardedPortAsync(port, cancellation) as SshStream
+        ?? throw new IOException("The fixture expected an SSH forwarding stream."))
     {
         var sent = new byte[32 * 1024];
         var received = new byte[sent.Length];
@@ -137,6 +137,9 @@ static async Task RunRelayAsync(
                 throw new IOException("Forwarded data did not match.");
             }
         }
+
+        // SshStream.Dispose starts CLOSE without waiting for it to be sent.
+        await forwarded.Channel.CloseAsync(cancellation);
     }
 
     await client.CloseAsync(SshDisconnectReason.ByApplication, "Forwarding verified");
