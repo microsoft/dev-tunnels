@@ -517,6 +517,52 @@ public class TunnelManagementClientTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InternalConnectRequiresExplicitTrustForRegionalRedirect(bool trustRegion)
+    {
+        const string sourceId = "test-relay";
+        const string connectPath = $"/tunnels/{TunnelId}/connect?accessScope=connect";
+        var serviceOrigin = new Uri("https://tunnels.svc.cluster.local/");
+        var regionalOrigin = new Uri("https://usw2.rel.tunnels.api.visualstudio.com/");
+        var redirectUri = new Uri(regionalOrigin, connectPath);
+        var tunnel = new Tunnel { ClusterId = "eun1", TunnelId = TunnelId };
+        var authorization = new AuthenticationHeaderValue("Bearer", "test-token");
+        var requests = new List<Uri>();
+        using var handler = new MockHttpMessageHandler(async (message, ct) =>
+        {
+            Assert.Equal(HttpMethod.Post, message.Method);
+            Assert.Equal(authorization, message.Headers.Authorization);
+            using var body = JsonDocument.Parse(await message.Content.ReadAsStringAsync(ct));
+            Assert.Equal(sourceId, body.RootElement.GetProperty("sourceId").GetString());
+            requests.Add(message.RequestUri);
+            return requests.Count == 1
+                ? RedirectResponse(redirectUri)
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(tunnel) };
+        });
+        await using var client = new ConnectTestClient(
+            this.userAgent, authorization, serviceOrigin, handler);
+
+        if (trustRegion)
+        {
+            client.AdditionalTrustedRedirectOrigins = new[] { regionalOrigin };
+            Assert.Equal(TunnelId, (await client.ConnectAsync(tunnel, sourceId, this.timeout)).TunnelId);
+            Assert.Equal(2, requests.Count);
+            Assert.Equal(redirectUri, requests[1]);
+        }
+        else
+        {
+            var error = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                client.ConnectAsync(tunnel, sourceId, this.timeout));
+            Assert.Equal(HttpStatusCode.TemporaryRedirect, error.StatusCode);
+            Assert.Equal(redirectUri, error.Data["Location"]);
+            Assert.Single(requests);
+        }
+
+        Assert.Equal(new Uri("https://eun1.tunnels.svc.cluster.local" + connectPath), requests[0]);
+    }
+
     private static HttpResponseMessage RedirectResponse(
         Uri location, HttpStatusCode status = HttpStatusCode.TemporaryRedirect) =>
         new HttpResponseMessage(status) { Headers = { Location = location } };
@@ -1113,6 +1159,25 @@ public class TunnelManagementClientTests
         var events = new List<TunnelClusterSelectionEventArgs>();
         client.ClusterSelected += (_, e) => events.Add(e);
         return (client, events, headers);
+    }
+
+    private sealed class ConnectTestClient(
+        ProductInfoHeaderValue userAgent,
+        AuthenticationHeaderValue authorization,
+        Uri serviceUri,
+        HttpMessageHandler handler)
+        : TunnelManagementClient(userAgent, () => Task.FromResult(authorization), serviceUri, handler)
+    {
+        public Task<Tunnel> ConnectAsync(Tunnel tunnel, string sourceId, CancellationToken cancellation) =>
+            this.SendTunnelRequestAsync<object, Tunnel>(
+                HttpMethod.Post,
+                tunnel,
+                new[] { TunnelAccessScopes.Connect },
+                path: "/connect",
+                query: "accessScope=connect",
+                options: new TunnelRequestOptions { FollowRedirects = true },
+                body: new { sourceId },
+                cancellation);
     }
 
     private sealed class MockHttpMessageHandler : DelegatingHandler
