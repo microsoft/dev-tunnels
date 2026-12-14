@@ -105,6 +105,7 @@ async fn run(relay_port: u16) -> TestResult {
     client.proxy = None;
     let baseline = http
         .post(format!("{control}/baseline"))
+        .timeout(Duration::from_secs(30))
         .body("offline-control")
         .send()
         .await?

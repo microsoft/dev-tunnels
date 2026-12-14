@@ -33,6 +33,10 @@ try {
 	if ($rustExitCode -ne 0) { throw "Rust example failed with exit code $rustExitCode" }
 	Write-Output 'INTEROP_OK'
 }
+catch {
+	if (Test-Path $stderr) { Get-Content $stderr -Tail 40 | Write-Host }
+	throw
+}
 finally {
 	$process.Refresh()
 	if (!$process.HasExited) {
