@@ -8,11 +8,27 @@ dotnet build --no-incremental
 
 We then have some end-to-end tests in the management client. These can be executed by first setting a the `TUNNEL_TEST_CLIENT_ID` to some valid AAD app ID, and then running `cargo test --features end_to_end -- --nocapture`. The first time you run the tests, you will be prompted to log in with device code authentication.
 
-## Relay host compatibility
+## Rust relay connections
 
-Rust hosts require a relay that supports the `tunnel-relay-host-v1-ssh` WebSocket subprotocol over TLS. The client-facing protocol remains v1. Before releasing the updated SDK, deploy relay support to the target environments and verify that a Rust host connects and a v1 client can forward traffic through it.
+The `connections` feature uses the in-tree [`tunnels-ssh`](ssh/DESIGN.md) transport.
+Build with OpenSSL 3 or newer, or enable `vendored-openssl`. The host uses
+the existing `tunnel-relay-host` WebSocket subprotocol over TLS. The outer
+session relies on TLS; each client session inside it uses encrypted SSH with
+host-key verification. No relay service update is required.
 
-The Rust workflow tests the host subprotocol upgrade over TLS, encrypted SSH, and the relay-opened v1 client channel against a loopback Microsoft SSH fixture. Run it locally from `rs/` with `cargo test --locked --features connections --lib encrypted_outer_ssh -- --ignored`. It requires the .NET 10 SDK but no tunnel or service credentials. It does not verify a deployed relay.
+`PortConnection::recv` and `ForwardedPortConnection::recv` now return
+`Result<Option<Vec<u8>>, TunnelError>`. Handle `Err` separately from `Ok(None)`
+(clean EOF). `TunnelRelayDisconnected` now wraps `RelayError` instead of a
+`russh` error; use `RelayError::is_host_key_rejected` to detect a host-key
+rejection.
+
+Run the following from this directory. The second test uses .NET 10 to run
+a loopback relay; neither command contacts the tunnel service.
+
+```shell
+cargo test --locked --workspace --features connections
+cargo test --locked --features connections --lib legacy_outer_ssh -- --ignored
+```
 
 ## Code Style and Formatting
 

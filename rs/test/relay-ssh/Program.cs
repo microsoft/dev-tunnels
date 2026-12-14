@@ -3,7 +3,6 @@
 
 using System.Diagnostics;
 using System.Net;
-using System.Reflection;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -11,8 +10,10 @@ using Microsoft.DevTunnels.Connections;
 using Microsoft.DevTunnels.Ssh;
 using Microsoft.DevTunnels.Ssh.Events;
 using Microsoft.DevTunnels.Ssh.Messages;
+using Microsoft.DevTunnels.Ssh.Tcp;
 
-const string hostProtocol = "tunnel-relay-host-v1-ssh";
+const string hostProtocol = "tunnel-relay-host";
+var expectedHostKey = args.Single();
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
 var cancellation = timeout.Token;
 var now = DateTimeOffset.UtcNow;
@@ -64,12 +65,13 @@ app.MapGet("/relay", async (HttpContext context) =>
         var trace = new TraceSource("loopback relay");
         await using (var transport = new WebSocketStream(socket, trace))
         {
-            await RunRelayAsync(transport, trace, cancellation);
+            await RunRelayAsync(transport, trace, expectedHostKey, cancellation);
         }
         completed.TrySetResult();
     }
     catch (Exception error)
     {
+        Console.Error.WriteLine(error);
         completed.TrySetException(error);
     }
 });
@@ -78,75 +80,65 @@ Console.WriteLine($"CA={Convert.ToBase64String(ca.RawData)}");
 Console.WriteLine($"PORT={new Uri(app.Urls.Single()).Port}");
 await completed.Task.WaitAsync(cancellation);
 
-static async Task RunRelayAsync(Stream transport, TraceSource trace, CancellationToken cancellation)
+static async Task RunRelayAsync(
+    Stream transport, TraceSource trace, string expectedHostKey, CancellationToken cancellation)
 {
-    // Match the encrypted v1 relay algorithms using an independent SSH stack.
+    const int port = 8080;
+    using var relay = new SshServerSession(new SshSessionConfiguration(useSecurity: false), trace);
+    await relay.ConnectAsync(transport, cancellation);
+
+    // Keep an unrelated client idle through the entire exchange.
+    using var idle = await relay.OpenChannelAsync("client-ssh-session-stream", cancellation);
+    await using var idleTransport = new SshStream(idle);
+    using var channel = await relay.OpenChannelAsync("client-ssh-session-stream", cancellation);
+    await using var innerTransport = new SshStream(channel);
     var config = new SshSessionConfiguration();
-    config.KeyExchangeAlgorithms.Clear();
-    config.KeyExchangeAlgorithms.Add(SshAlgorithms.KeyExchange.EcdhNistp256);
-    config.KeyExchangeAlgorithms.Add(SshAlgorithms.KeyExchange.DHGroup16Sha512);
-    config.PublicKeyAlgorithms.Clear();
-    config.PublicKeyAlgorithms.Add(SshAlgorithms.PublicKey.ECDsaSha2Nistp256);
-    config.EncryptionAlgorithms.Clear();
-    config.EncryptionAlgorithms.Add(SshAlgorithms.Encryption.Aes256Ctr);
-    config.HmacAlgorithms.Clear();
-    config.HmacAlgorithms.Add(SshAlgorithms.Hmac.HmacSha256Etm);
-    config.AuthenticationMethods.Clear();
-    config.AuthenticationMethods.Add(AuthenticationMethods.None);
-    // Lower the relay's internal test threshold so the fixture can exercise rekey quickly.
-    typeof(SshSessionConfiguration)
-        .GetProperty("KeyRotationThreshold", BindingFlags.Instance | BindingFlags.NonPublic)!
-        .SetValue(config, 8 * 1024 * 1024);
-    using var key = SshAlgorithms.PublicKey.ECDsaSha2Nistp256.GenerateKeyPair();
-    using var relay = new SshServerSession(config, trace);
-    relay.Credentials = new SshServerCredentials(key);
-    var authenticated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    relay.ClientAuthenticated += (_, _) => authenticated.SetResult();
-    relay.Authenticating += (_, e) =>
+    config.AddService(typeof(PortForwardingService));
+    using var client = new SshClientSession(config, trace);
+    client.Authenticating += (_, e) =>
     {
-        if (e.AuthenticationType == SshAuthenticationType.ClientNone && e.Username == "tunnel")
+        if (e.AuthenticationType == SshAuthenticationType.ServerPublicKey && e.PublicKey is not null)
         {
-            e.AuthenticationTask = Task.FromResult<ClaimsPrincipal?>(new ClaimsPrincipal());
+            var key = e.PublicKey.GetPublicKeyBytes(e.PublicKey.KeyAlgorithmName).ToBase64();
+            e.AuthenticationTask =
+                Task.FromResult<ClaimsPrincipal?>(key == expectedHostKey ? new ClaimsPrincipal() : null);
         }
     };
-    await relay.ConnectAsync(transport, cancellation);
-    await authenticated.Task.WaitAsync(cancellation);
-
-    // One client stops reading; the relay should still be able to open and use another channel.
-    using (var stalled = await relay.OpenChannelAsync(
-        new ChannelOpenMessage { ChannelType = "client-ssh-session-stream" }, null, cancellation))
+    var forwarding = client.ActivateService<PortForwardingService>();
+    forwarding.AcceptLocalConnectionsForForwardedPorts = false;
+    client.Request += (_, e) =>
     {
-        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        stalled.Closed += (_, _) => closed.TrySetResult();
-        var chunk = new byte[32 * 1024];
-        for (int i = 0; i < 192 && !stalled.IsClosed; ++i)
+        if (e.Request is PortForwardRequestMessage request &&
+            request.RequestType is "tcpip-forward" or "cancel-tcpip-forward")
         {
-            try
+            e.IsAuthorized = request.Port == port;
+        }
+    };
+    await client.ConnectAsync(innerTransport, cancellation);
+    if (!await client.AuthenticateAsync(new SshClientCredentials("tunnel", password: null), cancellation))
+    {
+        throw new InvalidOperationException("The encrypted inner session failed to authenticate.");
+    }
+
+    await forwarding.WaitForForwardedPortAsync(port, cancellation);
+    using (var forwarded = await forwarding.ConnectToForwardedPortAsync(port, cancellation)
+        ?? throw new IOException("The SDK did not return a forwarded stream."))
+    {
+        var sent = new byte[32 * 1024];
+        var received = new byte[sent.Length];
+        new Random(12345).NextBytes(sent);
+        for (int i = 0; i < 128; i++)
+        {
+            await forwarded.WriteAsync(sent, cancellation);
+            await forwarded.FlushAsync(cancellation);
+            await forwarded.ReadExactlyAsync(received, cancellation);
+            if (!sent.AsSpan().SequenceEqual(received))
             {
-                await stalled.SendAsync(Microsoft.DevTunnels.Ssh.Buffer.From(chunk), cancellation);
-            }
-            catch (ObjectDisposedException) when (stalled.IsClosed)
-            {
-                break;
+                throw new IOException("Forwarded data did not match.");
             }
         }
-        await closed.Task.WaitAsync(cancellation);
     }
 
-    using (var closing = await relay.OpenChannelAsync(
-        new ChannelOpenMessage { ChannelType = "client-ssh-session-stream" }, null, cancellation))
-    {
-        await closing.SendAsync(Microsoft.DevTunnels.Ssh.Buffer.From("final request"u8.ToArray()), cancellation);
-        await closing.CloseAsync(cancellation);
-    }
-
-    var channel = await relay.OpenChannelAsync(
-        new ChannelOpenMessage { ChannelType = "client-ssh-session-stream" }, null, cancellation);
-    await using var stream = new SshStream(channel);
-    var buffer = new byte[32 * 1024];
-    int count;
-    while ((count = await stream.ReadAsync(buffer, cancellation)) != 0)
-    {
-        await stream.WriteAsync(buffer.AsMemory(0, count), cancellation);
-    }
+    await client.CloseAsync(SshDisconnectReason.ByApplication, "Forwarding verified");
+    await relay.CloseAsync(SshDisconnectReason.ByApplication, "Interop verified");
 }

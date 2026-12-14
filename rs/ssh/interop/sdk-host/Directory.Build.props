@@ -1,0 +1,17 @@
+<Project>
+  <!-- Also passed as DirectoryBuildPropsPath to the SDK project references. -->
+  <PropertyGroup>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(MSBuildThisFileDirectory)bin\</BaseOutputPath>
+    <LangVersion>14.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <DevTunnelsSshPackageVersion>3.12.42</DevTunnelsSshPackageVersion>
+    <MicrosoftAspNetCoreWebUtilitiesPackageVersion>8.0.25</MicrosoftAspNetCoreWebUtilitiesPackageVersion>
+    <NuGetAudit>false</NuGetAudit>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' != 'SdkHost'">
+    <Compile Include="$(MSBuildProjectDirectory)\**\*.cs" Exclude="$(MSBuildProjectDirectory)\obj\**;$(MSBuildProjectDirectory)\bin\**" />
+    <PackageReference Include="Microsoft.VisualStudio.Validation" Version="17.13.22" />
+  </ItemGroup>
+</Project>

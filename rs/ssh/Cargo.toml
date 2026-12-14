@@ -1,0 +1,20 @@
+[package]
+name = "tunnels-ssh"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Minimal SSH-2 transport, authentication and connection protocol for the Dev Tunnels relay, built on OpenSSL."
+publish = false
+
+[dependencies]
+openssl = "0.10.80"
+openssl-sys = "0.9.116"
+tokio = { version = "1.20", features = ["io-util", "sync", "time", "rt", "macros"] }
+log = "0.4"
+thiserror = "1.0"
+
+[dev-dependencies]
+tokio = { version = "1.20", features = ["full"] }
+
+[features]
+vendored-openssl = ["openssl/vendored"]
