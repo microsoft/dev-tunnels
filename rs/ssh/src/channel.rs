@@ -298,7 +298,11 @@ impl ChannelWriter {
 
     fn unavailable(&self) -> bool {
         let state = lock(&self.handle.state);
-        state.peer_closed || state.session_closed || state.close_requested || state.write_eof
+        self.shutdown.is_some()
+            || state.peer_closed
+            || state.session_closed
+            || state.close_requested
+            || state.write_eof
     }
 }
 
@@ -464,5 +468,48 @@ impl AsyncWrite for Channel {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().writer).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn cancelling_eof_wait_does_not_reopen_the_writer() {
+        let (commands, mut receiver) = mpsc::channel(2);
+        let state = Arc::new(Mutex::new(ChannelState::new(1024, 1024)));
+        let mut channel = Channel::new(0, state.clone(), commands, Arc::new(Notify::new()));
+        {
+            let mut shutdown = Box::pin(channel.shutdown());
+            poll_fn(|cx| {
+                assert!(shutdown.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let Command::Flush { reply, .. } = receiver.try_recv().unwrap() else {
+                panic!("expected flush before EOF");
+            };
+            reply.send(Ok(())).unwrap();
+            poll_fn(|cx| {
+                assert!(shutdown.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+
+        assert_eq!(
+            channel.write(b"more data").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let Command::Eof { reply, .. } = receiver.try_recv().unwrap() else {
+            panic!("expected queued EOF");
+        };
+        assert!(receiver.try_recv().is_err());
+        lock(&state).write_eof = true;
+        reply.send(Ok(())).unwrap();
+        channel.shutdown().await.unwrap();
     }
 }

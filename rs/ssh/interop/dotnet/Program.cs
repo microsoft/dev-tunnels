@@ -488,6 +488,17 @@ internal static class Peer
 			Console.WriteLine($"hmac: {Names(config.HmacAlgorithms)}");
 			Console.WriteLine($"compression: {Names(config.CompressionAlgorithms)}");
 			Console.WriteLine($"extensions: {string.Join(", ", config.ProtocolExtensions)}");
+			if (name == "default")
+			{
+				foreach (var algorithm in config.KeyExchangeAlgorithms.Cast<SshAlgorithm?>()
+					.Concat(config.PublicKeyAlgorithms)
+					.Concat(config.EncryptionAlgorithms)
+					.Concat(config.HmacAlgorithms)
+					.Where(algorithm => algorithm is { IsAvailable: false }))
+				{
+					Console.WriteLine($"UNAVAILABLE {algorithm!.Name}");
+				}
+			}
 		}
 	}
 

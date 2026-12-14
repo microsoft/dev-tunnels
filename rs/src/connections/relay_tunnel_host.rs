@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
@@ -571,18 +571,15 @@ async fn serve_client_session(
 async fn serve_client_session_configured(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     config: ServerConfig,
-    mut ports: watch::Receiver<PortMap>,
+    ports: watch::Receiver<PortMap>,
 ) -> Result<(), tunnels_ssh::Error> {
     log::debug!("starting to serve host relay client session");
     let (session, mut events) = server::accept(stream, config).await?;
     log::debug!("host relay client session successfully authed");
 
-    let mut known_ports = ports.borrow_and_update().clone();
-    for port in known_ports.keys() {
-        session.tcpip_forward("127.0.0.1", *port).await.ok();
-    }
-
-    let mut watch_ports = true;
+    let announcements = advertise_ports(&session, ports.clone());
+    tokio::pin!(announcements);
+    let mut announcing = true;
     loop {
         tokio::select! {
             incoming = events.recv() => match incoming {
@@ -604,7 +601,8 @@ async fn serve_client_session_configured(
                             continue;
                         }
                     };
-                    if let Some(sender) = known_ports.get(&port) {
+                    let sender = ports.borrow().get(&port).cloned();
+                    if let Some(sender) = sender {
                         let channel = open.accept().await?;
                         let connection = ForwardedPortConnection { port, channel };
                         log::debug!("Opened connection to port {}", connection.port);
@@ -622,24 +620,58 @@ async fn serve_client_session_configured(
                 Some(Incoming::GlobalRequest(request)) => request.reply(false),
                 None => return session.closed().await,
             },
-            changed = ports.changed(), if watch_ports => {
-                if changed.is_err() {
-                    watch_ports = false;
-                    continue;
+            result = &mut announcements, if announcing => {
+                if let Err(error) = result {
+                    session.request_disconnect(DisconnectReason::ByApplication, "port announcement failed").ok();
+                    return Err(error);
                 }
-                let new_ports = ports.borrow_and_update().clone();
-                for port in new_ports.keys() {
-                    if !known_ports.contains_key(port) {
-                        session.tcpip_forward("127.0.0.1", *port).await.ok();
-                    }
-                }
-                for port in known_ports.keys() {
-                    if !new_ports.contains_key(port) {
-                        session.cancel_tcpip_forward("127.0.0.1", *port).await.ok();
-                    }
-                }
-                known_ports = new_ports;
+                announcing = false;
             },
+        }
+    }
+}
+
+async fn advertise_ports(
+    session: &Session,
+    mut ports: watch::Receiver<PortMap>,
+) -> tunnels_ssh::Result<()> {
+    // Keep requests below the driver's pending reply limit and keep peer
+    // acknowledgements out of the channel-accept path.
+    const CONCURRENT_ANNOUNCEMENTS: usize = 32;
+    let mut advertised = HashSet::new();
+    let mut replies = FuturesUnordered::new();
+    let mut current: HashSet<_> = ports.borrow_and_update().keys().copied().collect();
+    loop {
+        let removed: Vec<_> = advertised.difference(&current).copied().collect();
+        for port in removed {
+            session
+                .cancel_tcpip_forward_no_reply("127.0.0.1", port)
+                .await?;
+            advertised.remove(&port);
+        }
+        let added: Vec<_> = current
+            .difference(&advertised)
+            .take(CONCURRENT_ANNOUNCEMENTS - replies.len())
+            .copied()
+            .collect();
+        for port in added {
+            let reply = session.begin_tcpip_forward("127.0.0.1", port).await?;
+            advertised.insert(port);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            replies.push(async move { (port, tokio::time::timeout_at(deadline, reply).await) });
+        }
+        tokio::select! {
+            changed = ports.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+                current = ports.borrow_and_update().keys().copied().collect();
+            }
+            Some((port, reply)) = replies.next(), if !replies.is_empty() => {
+                if !reply.map_err(|_| tunnels_ssh::Error::Timeout)?? {
+                    log::debug!("client declined port announcement for {port}");
+                }
+            }
         }
     }
 }
@@ -711,13 +743,22 @@ impl RelayHandle {
     }
 
     /// Closes the tunnel and waits for all associated tasks to end.
-    pub async fn close(self) -> Result<(), TunnelError> {
+    pub async fn close(mut self) -> Result<(), TunnelError> {
         let result = self
             .session
             .disconnect(DisconnectReason::ByApplication, "disconnect")
             .await;
-        self.join.await.ok();
+        (&mut self.join).await.ok();
         result.map_err(TunnelError::relay_disconnected)
+    }
+}
+
+impl Drop for RelayHandle {
+    fn drop(&mut self) {
+        self.session
+            .request_disconnect(DisconnectReason::ByApplication, "host handle dropped")
+            .ok();
+        self.join.abort();
     }
 }
 
@@ -1306,34 +1347,16 @@ mod tests {
             let config = ClientConfig::new(move |key| key.to_base64() == host_key);
             let (session, mut events) = client::connect(client_stream, config).await.unwrap();
 
-            let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
-            let client_events = tokio::spawn(async move {
-                while let Some(incoming) = events.recv().await {
-                    match incoming {
-                        Incoming::GlobalRequest(request) => {
-                            let name = request.name().to_string();
-                            let info = request.tcpip_forward_info();
-                            request.reply(info.is_some());
-                            requests_tx.send((name, info)).unwrap();
-                        }
-                        Incoming::ChannelOpen(open) => {
-                            open.reject(
-                                ChannelOpenFailure::AdministrativelyProhibited,
-                                "client does not accept channels",
-                            )
-                            .await;
-                        }
-                    }
-                }
-            });
-
+            let Incoming::GlobalRequest(offer) = events.recv().await.unwrap() else {
+                panic!("expected port advertisement");
+            };
+            assert_eq!(offer.name(), "tcpip-forward");
+            assert!(offer.want_reply());
             assert_eq!(
-                requests_rx.recv().await.unwrap(),
-                (
-                    "tcpip-forward".to_string(),
-                    Some(("127.0.0.1".to_string(), 8080))
-                )
+                offer.tcpip_forward_info(),
+                Some(("127.0.0.1".to_string(), 8080))
             );
+            // Hold the acknowledgement while opening a connection to the port.
             let mut channel = session
                 .open_direct_tcpip("127.0.0.1", 8080, "127.0.0.1", 0)
                 .await
@@ -1358,13 +1381,16 @@ mod tests {
             ports_tx.send_modify(|ports| {
                 ports.remove(&8080);
             });
+            let Incoming::GlobalRequest(cancel) = events.recv().await.unwrap() else {
+                panic!("expected port withdrawal");
+            };
+            assert_eq!(cancel.name(), "cancel-tcpip-forward");
             assert_eq!(
-                requests_rx.recv().await.unwrap(),
-                (
-                    "cancel-tcpip-forward".to_string(),
-                    Some(("127.0.0.1".to_string(), 8080))
-                )
+                cancel.tcpip_forward_info(),
+                Some(("127.0.0.1".to_string(), 8080))
             );
+            assert!(!cancel.want_reply());
+            offer.reply(true);
 
             let (mut writer, mut reader) = connection.into_split();
             writer.write_all(b"split").await.unwrap();
@@ -1380,9 +1406,40 @@ mod tests {
                 .await
                 .unwrap();
             host.await.unwrap().unwrap();
-            client_events.await.unwrap();
         })
         .await
         .expect("inner session timed out");
+    }
+
+    #[tokio::test]
+    async fn dropping_host_handle_disconnects_idle_peer() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let key = HostKeyPair::generate_rsa(2048).unwrap();
+            let pin = key.public_key().to_base64();
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let ((session, mut events), (peer, _peer_events)) = tokio::try_join!(
+                client::connect(a, ClientConfig::new(move |key| key.to_base64() == pin)),
+                server::accept(b, ServerConfig::new(key)),
+            )
+            .unwrap();
+            let outer = session.clone();
+            let join = tokio::spawn(async move {
+                while events.recv().await.is_some() {}
+                outer.closed().await
+            });
+            let endpoint = serde_json::from_value(serde_json::json!({
+                "connectionMode": "TunnelRelay",
+                "hostId": "loopback"
+            }))
+            .unwrap();
+            drop(RelayHandle {
+                endpoint,
+                session,
+                join,
+            });
+            peer.closed().await.unwrap();
+        })
+        .await
+        .expect("host session stayed open after handle drop");
     }
 }

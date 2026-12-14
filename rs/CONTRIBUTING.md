@@ -22,13 +22,29 @@ host-key verification. No relay service update is required.
 `russh` error; use `RelayError::is_host_key_rejected` to detect a host-key
 rejection.
 
-Run the following from this directory. The second test uses .NET 10 to run
-a loopback relay; neither command contacts the tunnel service.
+Consume this SDK from Git or a checkout pinned to the intended revision.
+`tunnels-ssh` is an unpublished workspace dependency, and the `tunnels`
+manifest references it by path. This layout does not support publishing the
+SDK to crates.io. A registry release would first need both crates to be
+packageable, with a versioned transport dependency.
+
+Run the following from this directory. The TLS relay test uses .NET 10.
+These commands do not connect to the tunnel service.
 
 ```shell
 cargo test --locked --workspace --features connections
+cargo test --locked --no-default-features
+cargo test --locked --workspace --features connections,vendored-openssl
 cargo test --locked --features connections --lib legacy_outer_ssh -- --ignored
 ```
+
+The Rust workflow also runs the [forced-algorithm C# and TypeScript matrix](ssh/DESIGN.md#validation)
+and the [actual C# SDK host probe](ssh/interop/sdk-host/README.md) on Linux,
+macOS, and Windows. The matrix reports algorithms unavailable in the C# peer
+as skipped on Linux and macOS; Windows requires those cases to pass.
+Use the target application's OpenSSL provider for release validation where
+a FIPS provider is required. System and vendored build checks do not establish
+FIPS validation.
 
 ## Code Style and Formatting
 

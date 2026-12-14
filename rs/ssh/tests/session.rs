@@ -132,37 +132,72 @@ async fn read_packet(peer: &mut DuplexStream) -> Result<Vec<u8>> {
 }
 
 async fn raw_none_session() -> Result<(Session, Events, DuplexStream)> {
+    raw_none_session_with_limits(Limits::default()).await
+}
+
+async fn raw_none_session_with_limits(limits: Limits) -> Result<(Session, Events, DuplexStream)> {
     let (stream, mut peer) = tokio::io::duplex(4096);
-    let ((session, events), ()) = tokio::try_join!(
-        server::accept(stream, ServerConfig::insecure_none()),
-        async {
-            let mut init = vec![20];
-            init.extend_from_slice(&[0x5a; 16]);
-            for _ in 0..8 {
-                put_string(&mut init, b"none");
-            }
-            put_string(&mut init, b"");
-            put_string(&mut init, b"");
-            init.push(0);
-            init.extend_from_slice(&0u32.to_be_bytes());
-            let mut bytes = b"SSH-2.0-flush-test\r\n".to_vec();
-            bytes.extend(plain_packet(&init));
-            peer.write_all(&bytes).await?;
-            let mut version = Vec::new();
-            loop {
-                let byte = peer.read_u8().await?;
-                version.push(byte);
-                assert!(version.len() <= 255, "bounded identification");
-                if byte == b'\n' {
-                    break;
-                }
-            }
-            assert!(version.starts_with(b"SSH-2.0-"));
-            assert_eq!(read_packet(&mut peer).await?.first(), Some(&20));
-            Result::Ok(())
+    let mut config = ServerConfig::insecure_none();
+    config.limits = limits;
+    let ((session, events), ()) = tokio::try_join!(server::accept(stream, config), async {
+        let mut init = vec![20];
+        init.extend_from_slice(&[0x5a; 16]);
+        for _ in 0..8 {
+            put_string(&mut init, b"none");
         }
-    )?;
+        put_string(&mut init, b"");
+        put_string(&mut init, b"");
+        init.push(0);
+        init.extend_from_slice(&0u32.to_be_bytes());
+        let mut bytes = b"SSH-2.0-flush-test\r\n".to_vec();
+        bytes.extend(plain_packet(&init));
+        peer.write_all(&bytes).await?;
+        let mut version = Vec::new();
+        loop {
+            let byte = peer.read_u8().await?;
+            version.push(byte);
+            assert!(version.len() <= 255, "bounded identification");
+            if byte == b'\n' {
+                break;
+            }
+        }
+        assert!(version.starts_with(b"SSH-2.0-"));
+        assert_eq!(read_packet(&mut peer).await?.first(), Some(&20));
+        Result::Ok(())
+    })?;
     Ok((session, events, peer))
+}
+
+#[tokio::test]
+async fn disconnect_finishes_while_a_flush_is_backpressured() -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        let limits = Limits {
+            max_channels: 1,
+            ..Limits::default()
+        };
+        let (session, mut events, mut peer) = raw_none_session_with_limits(limits).await?;
+        let mut channel = raw_channel(&mut events, &mut peer, 0).await?;
+        channel.write_all(&[0; 8 * 1024]).await?;
+        let mut flush = Box::pin(channel.flush());
+        poll_fn(|cx| {
+            assert!(flush.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // The outstanding flush occupies the only waiter slot. Keep reads paused.
+        assert!(timeout(
+            Duration::from_millis(100),
+            session.global_request("test-barrier", &[], false),
+        )
+        .await
+        .is_err());
+        session
+            .disconnect(DisconnectReason::ByApplication, "done")
+            .await?;
+        session.closed().await
+    })
+    .await
+    .expect("disconnect must not wait for peer reads")
 }
 
 async fn raw_channel(events: &mut Events, peer: &mut DuplexStream, remote: u32) -> Result<Channel> {

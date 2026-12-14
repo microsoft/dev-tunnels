@@ -14,6 +14,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     io,
     sync::{Arc, Mutex, Weak},
     time::Duration,
@@ -49,6 +50,8 @@ pub struct Limits {
     pub rekey_time: Option<Duration>,
     /// Capacity of the peer-request event queue (default: 64).
     pub incoming_queue: usize,
+    /// Maximum bytes retained for an incoming global request or channel open.
+    pub max_incoming_request_size: usize,
 }
 
 impl Default for Limits {
@@ -62,12 +65,14 @@ impl Default for Limits {
             rekey_packets: 1 << 30,
             rekey_time: Some(Duration::from_secs(60 * 60)),
             incoming_queue: 64,
+            max_incoming_request_size: MAX_PAYLOAD_LEN,
         }
     }
 }
 
 struct SessionHandle {
     commands: mpsc::Sender<Command>,
+    disconnect: Arc<Mutex<Option<Disconnect>>>,
     ended: watch::Receiver<Option<Arc<End>>>,
     session_id: Option<Vec<u8>>,
     notify: Arc<Notify>,
@@ -118,6 +123,17 @@ impl Session {
 
     /// Sends a global request. Replies are matched in request order.
     pub async fn global_request(&self, name: &str, data: &[u8], want_reply: bool) -> Result<bool> {
+        self.queue_global_request(name, data, want_reply)
+            .await?
+            .await
+    }
+
+    async fn queue_global_request(
+        &self,
+        name: &str,
+        data: &[u8],
+        want_reply: bool,
+    ) -> Result<impl Future<Output = Result<bool>> + Send + 'static> {
         check_size(&[name.len(), data.len(), 16])?;
         let (reply, result) = oneshot::channel();
         self.command(Command::Global {
@@ -127,45 +143,71 @@ impl Session {
             reply,
         })
         .await?;
-        result.await.map_err(|_| Error::SessionClosed)?
+        Ok(async move { result.await.map_err(|_| Error::SessionClosed)? })
     }
 
     /// Requests TCP forwarding from the peer.
     pub async fn tcpip_forward(&self, address: &str, port: u32) -> Result<bool> {
-        self.forward("tcpip-forward", address, port).await
+        self.begin_tcpip_forward(address, port).await?.await
+    }
+
+    /// Queues a forwarding request and returns its independently awaitable reply.
+    pub async fn begin_tcpip_forward(
+        &self,
+        address: &str,
+        port: u32,
+    ) -> Result<impl Future<Output = Result<bool>> + Send + 'static> {
+        self.queue_forward("tcpip-forward", address, port, true)
+            .await
     }
 
     /// Cancels TCP forwarding previously requested from the peer.
     pub async fn cancel_tcpip_forward(&self, address: &str, port: u32) -> Result<bool> {
-        self.forward("cancel-tcpip-forward", address, port).await
+        self.queue_forward("cancel-tcpip-forward", address, port, true)
+            .await?
+            .await
     }
 
-    async fn forward(&self, name: &str, address: &str, port: u32) -> Result<bool> {
+    /// Sends a cancellation without waiting for a peer reply.
+    pub async fn cancel_tcpip_forward_no_reply(&self, address: &str, port: u32) -> Result<()> {
+        self.queue_forward("cancel-tcpip-forward", address, port, false)
+            .await?
+            .await
+            .map(|_| ())
+    }
+
+    async fn queue_forward(
+        &self,
+        name: &str,
+        address: &str,
+        port: u32,
+        want_reply: bool,
+    ) -> Result<impl Future<Output = Result<bool>> + Send + 'static> {
         check_size(&[address.len(), 64])?;
         let mut data = Writer::new();
         data.string(address.as_bytes()).u32(port);
-        self.global_request(name, &data.into_inner(), true).await
+        self.queue_global_request(name, &data.into_inner(), want_reply)
+            .await
     }
 
     /// Disconnects the session, attempting to notify the peer first.
     pub async fn disconnect(&self, reason: DisconnectReason, description: &str) -> Result<()> {
+        self.request_disconnect(reason, description)?;
+        let _ = self.closed().await;
+        Ok(())
+    }
+
+    /// Requests best-effort disconnect without waiting for the session to end.
+    pub fn request_disconnect(&self, reason: DisconnectReason, description: &str) -> Result<()> {
         if self.is_closed() {
             return Ok(());
         }
         check_size(&[description.len(), 32])?;
-        let (reply, result) = oneshot::channel();
-        if self
-            .command(Command::Disconnect {
-                reason,
-                description: description.into(),
-                reply,
-            })
-            .await
-            .is_err()
-        {
-            return Ok(());
-        }
-        result.await.ok();
+        lock(&self.handle.disconnect).get_or_insert_with(|| Disconnect {
+            reason,
+            description: description.into(),
+        });
+        self.handle.notify.notify_one();
         Ok(())
     }
 
@@ -412,11 +454,11 @@ pub(crate) enum Command {
         state: Arc<Mutex<ChannelState>>,
         reply: oneshot::Sender<Result<()>>,
     },
-    Disconnect {
-        reason: DisconnectReason,
-        description: String,
-        reply: oneshot::Sender<()>,
-    },
+}
+
+struct Disconnect {
+    reason: DisconnectReason,
+    description: String,
 }
 
 struct End(Option<Error>);
@@ -606,6 +648,8 @@ where
         || limits.max_packet_size as usize > MAX_PAYLOAD_LEN - 16
         || limits.incoming_queue == 0
         || limits.incoming_queue > 65536
+        || limits.max_incoming_request_size == 0
+        || limits.max_incoming_request_size > MAX_PAYLOAD_LEN
         || limits.rekey_bytes == 0
         || limits.rekey_packets == 0
         || limits.rekey_time == Some(Duration::ZERO)
@@ -636,8 +680,10 @@ where
     let (events, incoming) = mpsc::channel(limits.incoming_queue);
     let (ended, status) = watch::channel(None);
     let notify = Arc::new(Notify::new());
+    let disconnect = Arc::new(Mutex::new(None));
     let handle = Arc::new(SessionHandle {
         commands: commands.clone(),
+        disconnect: disconnect.clone(),
         ended: status,
         session_id: transport.session_id.clone(),
         notify: notify.clone(),
@@ -656,7 +702,7 @@ where
         notify: notify.clone(),
         handle: Arc::downgrade(&handle),
         ended,
-        disconnect_reply: None,
+        disconnect,
     };
     tokio::spawn(driver.run(stream));
     Ok((
@@ -811,7 +857,7 @@ struct Driver {
     notify: Arc<Notify>,
     handle: Weak<SessionHandle>,
     ended: watch::Sender<Option<Arc<End>>>,
-    disconnect_reply: Option<oneshot::Sender<()>>,
+    disconnect: Arc<Mutex<Option<Disconnect>>>,
 }
 
 struct PendingFlush {
@@ -896,9 +942,6 @@ impl Driver {
         self.incoming_global.clear();
         drain_output(&mut stream, &mut self.transport).await;
         self.ended.send(Some(Arc::new(End(result.err())))).ok();
-        if let Some(reply) = self.disconnect_reply.take() {
-            reply.send(()).ok();
-        }
         log::debug!("SSH session driver ended");
     }
 
@@ -907,6 +950,25 @@ impl Driver {
         let mut buffer = vec![0; 32 * 1024];
         let mut dirty = false;
         loop {
+            // Shutdown must not wait behind backpressured data or flush commands.
+            let disconnect = lock(&self.disconnect).take();
+            if let Some(disconnect) = disconnect {
+                // Preserve already queued writes and CLOSEs where there is room.
+                // Do not wait for command producers, peer reads, or flushes.
+                self.receiver.close();
+                while self.transport.queued_bytes() < HIGH_WATER {
+                    let Ok(command) = self.receiver.try_recv() else {
+                        break;
+                    };
+                    self.controls()?;
+                    self.command(command)?;
+                }
+                self.controls()?;
+                self.transport
+                    .disconnect(disconnect.reason, &disconnect.description)
+                    .ok();
+                return Ok(());
+            }
             while let Some((sequence, payload)) = self.transport.decoder.next_packet()? {
                 if !self.transport.handle(sequence, &payload)? {
                     self.packet(sequence, &payload)?;
@@ -1046,9 +1108,7 @@ impl Driver {
                 Action::Command(Some(command)) => {
                     // Send replies the application made before this command.
                     self.controls()?;
-                    if self.command(command)? {
-                        return Ok(());
-                    }
+                    self.command(command)?;
                 }
                 Action::Command(None) => return Ok(()),
                 Action::Wake => {}
@@ -1078,7 +1138,7 @@ impl Driver {
         Err(Error::Protocol("no channel identifiers available"))
     }
 
-    fn command(&mut self, command: Command) -> Result<bool> {
+    fn command(&mut self, command: Command) -> Result<()> {
         match command {
             Command::Open {
                 channel_type,
@@ -1089,7 +1149,7 @@ impl Driver {
                     Ok(id) => id,
                     Err(error) => {
                         reply.send(Err(error)).ok();
-                        return Ok(false);
+                        return Ok(());
                     }
                 };
                 let mut open = Writer::message(msg::CHANNEL_OPEN);
@@ -1124,7 +1184,7 @@ impl Driver {
                     reply
                         .send(Err(Error::Protocol("too many pending global requests")))
                         .ok();
-                    return Ok(false);
+                    return Ok(());
                 }
                 let mut request = Writer::message(msg::GLOBAL_REQUEST);
                 request.string(name.as_bytes()).bool(want_reply).raw(&data);
@@ -1139,7 +1199,7 @@ impl Driver {
                 let mut state = lock(&state);
                 state.pending_writes = state.pending_writes.saturating_sub(1);
                 if let Some(entry) = self.channels.get(&id) {
-                    if !entry.sent_close && !entry.received_close {
+                    if !entry.sent_close && !entry.received_close && !state.write_eof {
                         let remote = entry
                             .remote
                             .ok_or(Error::Protocol("data before channel open"))?;
@@ -1194,17 +1254,8 @@ impl Driver {
                     );
                 }
             }
-            Command::Disconnect {
-                reason,
-                description,
-                reply,
-            } => {
-                self.transport.disconnect(reason, &description)?;
-                self.disconnect_reply = Some(reply);
-                return Ok(true);
-            }
         }
-        Ok(false)
+        Ok(())
     }
 
     fn controls(&mut self) -> Result<()> {
@@ -1410,17 +1461,25 @@ impl Driver {
     }
 
     fn incoming_open(&mut self, reader: &mut Reader<'_>) -> Result<()> {
-        let channel_type = reader.utf8()?.to_owned();
+        let channel_type = reader.utf8()?;
         let remote = reader.u32()?;
         let window = reader.u32()?;
         let packet = reader.u32()?;
-        let extra_data = reader.rest().to_vec();
+        let extra_data = reader.rest();
         if self
             .channels
             .values()
             .any(|entry| entry.remote == Some(remote))
         {
             return Err(Error::Protocol("duplicate remote channel identifier"));
+        }
+        if channel_type.len() + extra_data.len() > self.limits.max_incoming_request_size {
+            return open_failure(
+                &mut self.transport,
+                remote,
+                ChannelOpenFailure::ResourceShortage,
+                "channel request too large",
+            );
         }
         let packet = match remote_packet(packet) {
             Ok(packet) => packet,
@@ -1446,8 +1505,8 @@ impl Driver {
         };
         let decision = Arc::new(Mutex::new(None));
         let incoming = Incoming::ChannelOpen(IncomingChannel {
-            channel_type,
-            extra_data,
+            channel_type: channel_type.to_owned(),
+            extra_data: extra_data.to_vec(),
             decision: decision.clone(),
             notify: self.notify.clone(),
             answered: false,
@@ -1580,9 +1639,16 @@ impl Driver {
     }
 
     fn incoming_request(&mut self, reader: &mut Reader<'_>) -> Result<()> {
-        let name = reader.utf8()?.to_owned();
+        let name = reader.utf8()?;
         let want_reply = reader.bool()?;
-        let data = reader.rest().to_vec();
+        let data = reader.rest();
+        if name.len() + data.len() > self.limits.max_incoming_request_size {
+            return if want_reply {
+                self.queue_global_failure()
+            } else {
+                Ok(())
+            };
+        }
         // Bound application-held unanswered requests as well as queued events.
         // Consecutive automatic failures are compressed while an earlier reply
         // is outstanding, preserving RFC 4254 response order without allocation.
@@ -1597,8 +1663,8 @@ impl Driver {
         }
         let decision = Arc::new(Mutex::new(None));
         let incoming = Incoming::GlobalRequest(IncomingGlobalRequest {
-            name,
-            data,
+            name: name.to_owned(),
+            data: data.to_vec(),
             want_reply,
             decision: decision.clone(),
             notify: self.notify.clone(),

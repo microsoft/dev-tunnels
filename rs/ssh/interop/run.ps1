@@ -12,11 +12,12 @@
 # Offline harness regression (no peer builds/install): .\test-process-contract.ps1
 
 param(
-    [string]$RustPeer = (Join-Path $PSScriptRoot '..\..\target\debug\examples\interop_peer.exe'),
+    [string]$RustPeer = (Join-Path $PSScriptRoot ('../../target/debug/examples/interop_peer' + $(if ($IsWindows) { '.exe' }))),
     [string]$DotnetPeer = (Join-Path $PSScriptRoot 'dotnet\bin\Debug\net10.0\SshInteropPeer.dll'),
     [string]$NodePeer = (Join-Path $PSScriptRoot 'node\peer.js'),
     [int]$Bytes = 4194304,
-    [switch]$Trace
+    [switch]$Trace,
+    [switch]$AllowUnavailableDotnetAlgorithms
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,6 +26,10 @@ $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $logDir = Join-Path $PSScriptRoot 'logs'
 New-Item -ItemType Directory -Force $logDir | Out-Null
 $script:results = @()
+$capabilities = & dotnet $DotnetPeer print-algorithms
+if ($LASTEXITCODE -ne 0) { throw "C# algorithm capability probe failed (exit $LASTEXITCODE)" }
+$unavailable = @($capabilities | Where-Object { $_ -like 'UNAVAILABLE *' } |
+    ForEach-Object { $_.Substring('UNAVAILABLE '.Length) })
 
 function Invoke-Case([string]$name, [scriptblock]$body) {
     try {
@@ -37,7 +42,19 @@ function Invoke-Case([string]$name, [scriptblock]$body) {
 
 $traceArg = if ($Trace) { @('--trace') } else { @() }
 
+function Skip-UnavailableDotnetCase([string]$name, [string[]]$algs) {
+    $unsupported = @($algs | Where-Object { $_ -in $unavailable })
+    if ($AllowUnavailableDotnetAlgorithms -and $unsupported.Count) {
+        $script:results += [pscustomobject]@{
+            Case = $name; Result = 'SKIP'; Detail = "C# peer does not provide: $($unsupported -join ', ')"
+        }
+        return $true
+    }
+    return $false
+}
+
 function Test-RustClientToDotnetServer([string]$name, [string[]]$algs) {
+    if (Skip-UnavailableDotnetCase $name $algs) { return }
     Invoke-Case $name {
         $mode = if ($algs.Count) { @('server', '--port', '0') } else { @('host', '--port', '0', '--forward-port', '8080') }
         $server = Start-Peer "$name-cs" 'dotnet' (@($DotnetPeer) + $mode + @('--max-sessions', '1') + $algs + $traceArg)
@@ -59,6 +76,7 @@ function Test-RustClientToDotnetServer([string]$name, [string[]]$algs) {
 }
 
 function Test-DotnetClientToRustServer([string]$name, [string[]]$algs) {
+    if (Skip-UnavailableDotnetCase $name $algs) { return }
     Invoke-Case $name {
         $server = Start-Peer "$name-rs" $RustPeer @('server', '0')
         try {
@@ -103,6 +121,7 @@ foreach ($algs in $matrix) {
 }
 Test-DotnetClientToRustServer 'dotnet-client->rust-server[kex-guess]' @('--kex-guess', 'true')
 Test-DotnetClientToRustServer 'dotnet-client->rust-server[kex-guess+diffie-hellman-group14-sha256]' @('--kex-guess', 'true', '--kex', 'diffie-hellman-group14-sha256')
+Test-DotnetClientToRustServer 'dotnet-client->rust-server[kex-guess+rsa-sha2-256]' @('--kex-guess', 'true', '--pk', 'rsa-sha2-256')
 foreach ($pk in @('ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp256')) {
     Test-RustClientToDotnetServer "rust-client->dotnet-host[$pk]" @('--pk', $pk)
 }

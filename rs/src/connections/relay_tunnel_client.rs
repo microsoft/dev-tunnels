@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
@@ -10,11 +10,15 @@ use std::{
     time::Duration,
 };
 
-use crate::{contracts::TunnelEndpoint, management::TunnelManagementClient};
+use crate::{
+    contracts::{TunnelEndpoint, TUNNEL_MAX_PORTS},
+    management::TunnelManagementClient,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
     sync::watch,
+    time::Instant,
 };
 use tunnels_ssh::{
     client::{self, ClientConfig},
@@ -30,6 +34,8 @@ use super::{
 const PORT_FORWARD_WAIT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const PORT_FORWARD_WAIT: Duration = Duration::from_millis(100);
+const MAX_FORWARD_BIND_ADDRESSES: usize = 8;
+const MAX_FORWARD_ADDRESS_BYTES: usize = 255;
 
 /// The RelayTunnelClient connects to a tunnel as a client via the tunneling
 /// service's relay. After connecting, you can open connections to individual
@@ -147,7 +153,7 @@ impl RelayTunnelClient {
             }
             verified
         });
-        config.limits = super::ssh_limits(1024 * 1024);
+        config.limits = relay_client_limits();
         let (session, events) = client::connect(cnx, config)
             .await
             .map_err(TunnelError::relay_disconnected)?;
@@ -163,53 +169,114 @@ impl RelayTunnelClient {
 /// to forwarded ports on the tunnel host.
 pub struct ClientRelayHandle {
     session: Session,
-    forwarded_ports: watch::Receiver<HashMap<u32, PortAdvertisement>>,
+    forwarded_ports: watch::Receiver<PortAdvertisements>,
     close_tx: watch::Sender<bool>,
     close_rx: watch::Receiver<bool>,
 }
 
-#[derive(Clone)]
-enum PortAdvertisement {
-    Advertised(String),
-    Cancelled,
+fn relay_client_limits() -> tunnels_ssh::Limits {
+    let mut limits = super::ssh_limits(1024 * 1024);
+    // A C# host can send all initial advertisements together. Bound each
+    // queued event so the larger queue does not retain large requests.
+    limits.incoming_queue = TUNNEL_MAX_PORTS as usize + limits.incoming_queue;
+    limits.max_incoming_request_size = 512;
+    limits
+}
+
+struct PortAdvertisements {
+    addresses: HashMap<u16, Vec<String>>,
+    withdrawn: HashSet<u16>,
+    legacy_after: Instant,
+}
+
+impl PortAdvertisements {
+    fn new() -> Self {
+        Self {
+            addresses: HashMap::new(),
+            withdrawn: HashSet::new(),
+            legacy_after: Instant::now() + PORT_FORWARD_WAIT,
+        }
+    }
+
+    fn update(&mut self, port: u32, address: String, add: bool) -> bool {
+        let Ok(port) = u16::try_from(port) else {
+            return false;
+        };
+        if port == 0 || address.len() > MAX_FORWARD_ADDRESS_BYTES {
+            return false;
+        }
+        if add {
+            if self.addresses.len() >= TUNNEL_MAX_PORTS as usize
+                && !self.addresses.contains_key(&port)
+            {
+                return false;
+            }
+            let addresses = self.addresses.entry(port).or_default();
+            if let Some(index) = addresses.iter().position(|existing| existing == &address) {
+                addresses.remove(index);
+            } else if addresses.len() >= MAX_FORWARD_BIND_ADDRESSES {
+                return false;
+            }
+            addresses.push(address);
+            self.withdrawn.remove(&port);
+        } else {
+            let Some(addresses) = self.addresses.get_mut(&port) else {
+                return false;
+            };
+            let Some(index) = addresses.iter().position(|existing| existing == &address) else {
+                return false;
+            };
+            addresses.remove(index);
+            if addresses.is_empty() {
+                self.addresses.remove(&port);
+                // A tombstone stores only a validated u16, never a peer-provided address.
+                self.withdrawn.insert(port);
+            }
+        }
+        true
+    }
 }
 
 impl ClientRelayHandle {
     pub(super) fn new(session: Session, mut events: Events) -> Self {
-        let (ports_tx, forwarded_ports) = watch::channel(HashMap::new());
+        let (ports_tx, forwarded_ports) = watch::channel(PortAdvertisements::new());
+        let (close_tx, close_rx) = watch::channel(false);
+        let mut event_close = close_rx.clone();
         tokio::spawn(async move {
-            while let Some(incoming) = events.recv().await {
-                match incoming {
-                    Incoming::GlobalRequest(request) => {
-                        // Acknowledge host port forwards without listening locally,
-                        // matching the C# SDK client.
-                        if let Some((address, port)) = request.tcpip_forward_info() {
-                            ports_tx.send_modify(|ports| {
-                                if request.name() == "tcpip-forward" {
-                                    ports.insert(port, PortAdvertisement::Advertised(address));
-                                } else {
-                                    // Retain withdrawal state so this port cannot use
-                                    // the legacy fallback after cancellation.
-                                    ports.insert(port, PortAdvertisement::Cancelled);
-                                }
-                            });
-                            request.reply(true);
-                        } else {
-                            request.reply(false);
+            let process_events = async {
+                while let Some(incoming) = events.recv().await {
+                    match incoming {
+                        Incoming::GlobalRequest(request) => {
+                            // Acknowledge host port forwards without listening locally,
+                            // matching the C# SDK client.
+                            let accepted =
+                                request.tcpip_forward_info().is_some_and(|(address, port)| {
+                                    ports_tx.send_if_modified(|ports| {
+                                        ports.update(
+                                            port,
+                                            address,
+                                            request.name() == "tcpip-forward",
+                                        )
+                                    })
+                                });
+                            request.reply(accepted);
+                        }
+                        Incoming::ChannelOpen(open) => {
+                            open.reject(
+                                ChannelOpenFailure::AdministrativelyProhibited,
+                                "client does not accept channels",
+                            )
+                            .await;
                         }
                     }
-                    Incoming::ChannelOpen(open) => {
-                        open.reject(
-                            ChannelOpenFailure::AdministrativelyProhibited,
-                            "client does not accept channels",
-                        )
-                        .await;
-                    }
                 }
+            };
+            tokio::select! {
+                _ = event_close.changed() => {},
+                _ = process_events => {},
             }
         });
 
-        let (close_tx, close_rx) = watch::channel(false);
         Self {
             session,
             forwarded_ports,
@@ -221,9 +288,9 @@ impl ClientRelayHandle {
     /// Opens a connection to the specified port on the tunnel host, returning
     /// a `PortConnection` that can be used to send and receive data.
     ///
-    /// Uses `forwarded-tcpip` with the host's advertised bind address. If the
-    /// port is not yet announced, waits up to five seconds for its announcement
-    /// before falling back to `direct-tcpip` only for never-advertised ports.
+    /// Uses `forwarded-tcpip` with the host's advertised bind address.
+    /// During the first five seconds of the session, waits for an announcement
+    /// before falling back to `direct-tcpip` for never-advertised ports.
     /// A cancelled port fails immediately; a refused open is never retried.
     pub async fn connect_to_port(&self, port: u16) -> Result<PortConnection, TunnelError> {
         let channel = open_port_channel(&self.session, self.forwarded_ports.clone(), port)
@@ -237,13 +304,13 @@ impl ClientRelayHandle {
     /// bound to. The requested port must be available locally.
     ///
     /// Each connection uses `forwarded-tcpip` with the host's advertised bind
-    /// address, waiting up to five seconds for an announcement before falling
-    /// back to `direct-tcpip` only for never-advertised ports. Cancelled ports
+    /// address. A session-wide five-second discovery window precedes fallback to
+    /// `direct-tcpip` for never-advertised ports. Cancelled ports
     /// fail immediately, and refused opens are never retried.
     ///
     /// TCP half-closes are forwarded without interrupting the opposite direction.
     ///
-    /// The listener will be stopped when `close()` is called on this handle.
+    /// Dropping or closing this handle stops the listener.
     pub async fn forward_port_locally(&self, port: u16) -> Result<SocketAddr, TunnelError> {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         let listener = TcpListener::bind(addr)
@@ -305,30 +372,32 @@ impl ClientRelayHandle {
 /// Opens a host-announced port, or uses the legacy direct path after a bounded wait.
 async fn open_port_channel(
     session: &Session,
-    mut forwarded_ports: watch::Receiver<HashMap<u32, PortAdvertisement>>,
+    mut forwarded_ports: watch::Receiver<PortAdvertisements>,
     port: u16,
 ) -> tunnels_ssh::Result<Channel> {
-    let address = tokio::time::timeout(PORT_FORWARD_WAIT, async {
-        loop {
-            if let Some(state) = forwarded_ports.borrow_and_update().get(&(port as u32)) {
-                return match state {
-                    PortAdvertisement::Advertised(address) => Ok(address.clone()),
-                    PortAdvertisement::Cancelled => Err(tunnels_ssh::Error::ChannelOpenFailed {
-                        reason: ChannelOpenFailure::AdministrativelyProhibited,
-                        description: "host withdrew port".into(),
-                    }),
-                };
+    let address = loop {
+        let legacy_after = {
+            let ports = forwarded_ports.borrow_and_update();
+            if let Some(address) = ports.addresses.get(&port).and_then(|list| list.last()) {
+                break Some(address.clone());
             }
-            forwarded_ports
-                .changed()
-                .await
-                .map_err(|_| tunnels_ssh::Error::SessionClosed)?;
+            if ports.withdrawn.contains(&port) {
+                return Err(tunnels_ssh::Error::ChannelOpenFailed {
+                    reason: ChannelOpenFailure::AdministrativelyProhibited,
+                    description: "host withdrew port".into(),
+                });
+            }
+            ports.legacy_after
+        };
+        if Instant::now() >= legacy_after {
+            break None;
         }
-    })
-    .await;
+        if let Ok(result) = tokio::time::timeout_at(legacy_after, forwarded_ports.changed()).await {
+            result.map_err(|_| tunnels_ssh::Error::SessionClosed)?;
+        }
+    };
 
-    if let Ok(address) = address {
-        let address = address?;
+    if let Some(address) = address {
         // RFC 4254 §7.2: connected address/port, then originator address/port.
         let mut extra = Vec::new();
         for (address, port) in [(address.as_str(), port as u32), ("127.0.0.1", 0)] {
@@ -348,7 +417,7 @@ async fn open_port_channel(
 async fn relay_tcp_to_channel(
     mut stream: tokio::net::TcpStream,
     session: &Session,
-    forwarded_ports: watch::Receiver<HashMap<u32, PortAdvertisement>>,
+    forwarded_ports: watch::Receiver<PortAdvertisements>,
     port: u16,
 ) -> Result<(), io::Error> {
     let channel = match open_port_channel(session, forwarded_ports, port).await {
@@ -477,10 +546,7 @@ pub(super) mod tests {
         port: u16,
     ) -> (tokio::net::TcpStream, JoinHandle<io::Result<()>>) {
         let mut ports = handle.forwarded_ports.clone();
-        while !matches!(
-            ports.borrow_and_update().get(&(port as u32)),
-            Some(PortAdvertisement::Advertised(_))
-        ) {
+        while !ports.borrow_and_update().addresses.contains_key(&port) {
             ports.changed().await.unwrap();
         }
         // Use a separate ephemeral listener: the host service owns the remote port.
@@ -603,22 +669,73 @@ pub(super) mod tests {
         a: DuplexStream,
         b: DuplexStream,
     ) -> (ClientRelayHandle, Session, Events) {
+        let ((session, events), (peer, peer_events)) = raw_session_pair(a, b).await;
+        (ClientRelayHandle::new(session, events), peer, peer_events)
+    }
+
+    async fn raw_session_pair(
+        a: DuplexStream,
+        b: DuplexStream,
+    ) -> ((Session, Events), (Session, Events)) {
         let key = tunnels_ssh::HostKeyPair::generate_rsa(2048).unwrap();
         let pin = key.public_key().to_base64();
         let mut client_config = ClientConfig::new(move |key| key.to_base64() == pin);
         client_config.security = Security::Encrypted;
+        client_config.limits = relay_client_limits();
         let mut server_config = tunnels_ssh::server::ServerConfig::new(key);
         server_config.security = Security::Encrypted;
-        let ((session, events), (server, server_events)) = tokio::try_join!(
+        tokio::try_join!(
             client::connect(a, client_config),
             tunnels_ssh::server::accept(b, server_config),
         )
-        .unwrap();
-        (
-            ClientRelayHandle::new(session, events),
-            server,
-            server_events,
-        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dropping_client_handle_disconnects_idle_peer() {
+        let (handle, server, _events) = session_pair().await;
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(2), server.closed())
+            .await
+            .expect("client did not disconnect")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn initial_announcement_burst_fits_before_events_are_polled() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let ((session, events), (peer, mut peer_events)) = raw_session_pair(a, b).await;
+            let (client_channel, mut peer_channel) = tokio::join!(
+                session.open_direct_tcpip("127.0.0.1", 8080, "127.0.0.1", 0),
+                accept_port(&mut peer_events, "direct-tcpip", "127.0.0.1", 8080),
+            );
+            let mut client_channel = client_channel.unwrap();
+            let mut fields = [0; 17];
+            fields[..4].copy_from_slice(&9u32.to_be_bytes());
+            fields[4..13].copy_from_slice(b"127.0.0.1");
+            for port in 1..TUNNEL_MAX_PORTS as u32 {
+                fields[13..].copy_from_slice(&port.to_be_bytes());
+                peer.global_request("tcpip-forward", &fields, false)
+                    .await
+                    .unwrap();
+            }
+            peer_channel.send(b"queued").await.unwrap();
+            assert_eq!(client_channel.recv().await.unwrap().unwrap(), b"queued");
+
+            let handle = ClientRelayHandle::new(session, events);
+            assert!(peer
+                .tcpip_forward("127.0.0.1", TUNNEL_MAX_PORTS as u32)
+                .await
+                .unwrap());
+            assert_eq!(
+                handle.forwarded_ports.borrow().addresses.len(),
+                TUNNEL_MAX_PORTS as usize
+            );
+            handle.close().await.unwrap();
+        })
+        .await
+        .expect("announcement burst deadline");
     }
 
     async fn check_port_recv(end: ReceiveEnd) {
@@ -869,13 +986,19 @@ pub(super) mod tests {
     async fn never_advertised_port_waits_then_attempts_direct_once_and_recv_reports_failure() {
         tokio::time::timeout(Duration::from_secs(30), async {
             let (handle, server, mut events) = session_pair().await;
-            // This host never announces any port.
-            let started = tokio::time::Instant::now();
+            let legacy_after = handle.forwarded_ports.borrow().legacy_after;
             let (connection, mut channel) = tokio::join!(
                 handle.connect_to_port(8080),
                 accept_port(&mut events, "direct-tcpip", "127.0.0.1", 8080),
             );
-            assert!(started.elapsed() >= PORT_FORWARD_WAIT);
+            assert!(Instant::now() >= legacy_after);
+            assert!(server.tcpip_forward("::1", 8081).await.unwrap());
+            let (late, peer) = tokio::join!(
+                handle.connect_to_port(8081),
+                accept_port(&mut events, "forwarded-tcpip", "::1", 8081),
+            );
+            late.unwrap().close().await;
+            peer.close().await;
             let mut connection = connection.unwrap();
             channel.send(b"prefix").await.unwrap();
             assert_eq!(connection.recv().await.unwrap(), Some(b"prefix".to_vec()));
@@ -894,6 +1017,52 @@ pub(super) mod tests {
         })
         .await
         .expect("receive failure deadline");
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_bind_keeps_other_addresses_available() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (handle, server, mut events) = session_pair().await;
+            assert!(server.tcpip_forward("127.0.0.1", 8080).await.unwrap());
+            assert!(server.tcpip_forward("::1", 8080).await.unwrap());
+            assert!(server.cancel_tcpip_forward("::1", 8080).await.unwrap());
+            let (connection, channel) = tokio::join!(
+                handle.connect_to_port(8080),
+                accept_port(&mut events, "forwarded-tcpip", "127.0.0.1", 8080),
+            );
+            connection.unwrap().close().await;
+            channel.close().await;
+            assert!(server
+                .cancel_tcpip_forward("127.0.0.1", 8080)
+                .await
+                .unwrap());
+            assert!(handle.connect_to_port(8080).await.is_err());
+            handle.close().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn advertisements_validate_before_retaining_state() {
+        let mut ports = PortAdvertisements::new();
+        assert!(!ports.update(0, "localhost".into(), true));
+        assert!(!ports.update(u32::from(u16::MAX) + 1, "localhost".into(), true));
+        assert!(!ports.update(8080, "x".repeat(MAX_FORWARD_ADDRESS_BYTES + 1), true));
+        assert!(!ports.update(8080, "localhost".into(), false));
+        assert!(ports.addresses.is_empty() && ports.withdrawn.is_empty());
+
+        for port in 1..=TUNNEL_MAX_PORTS as u32 {
+            assert!(ports.update(port, "localhost".into(), true));
+        }
+        assert!(!ports.update(8080, "localhost".into(), true));
+        for i in 1..MAX_FORWARD_BIND_ADDRESSES {
+            assert!(ports.update(1, format!("bind-{i}"), true));
+        }
+        assert!(!ports.update(1, "one-too-many".into(), true));
+        assert!(ports.update(2, "localhost".into(), false));
+        assert!(ports.update(8080, "localhost".into(), true));
+        assert!(ports.withdrawn.contains(&2));
     }
 
     #[tokio::test]

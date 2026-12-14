@@ -187,6 +187,18 @@ pub struct Negotiated {
     pub ignore_guessed_packet: bool,
 }
 
+impl Negotiated {
+    /// The Microsoft SSH clients compare only key exchange, not host-key preference.
+    pub(crate) fn use_kex_only_guess(&mut self, remote: &KexInit) {
+        let kex = match self.kex {
+            NegotiatedKex::None => "none",
+            NegotiatedKex::Alg(algorithm) => algorithm.name(),
+        };
+        self.ignore_guessed_packet =
+            remote.first_kex_packet_follows && remote.kex.first().map(String::as_str) != Some(kex);
+    }
+}
+
 /// Negotiates algorithms. `local` must be our own KEXINIT (built with
 /// `KexInit::local` for `security`). Picks the first client algorithm the
 /// server also supports, per category. Requires compression "none". With
@@ -287,14 +299,9 @@ pub fn negotiate(
             ignore_guessed_packet: false,
         }
     };
-    let kex_name = match negotiated.kex {
-        NegotiatedKex::None => "none",
-        NegotiatedKex::Alg(alg) => alg.name(),
-    };
-    let host_name = negotiated.host_key.map_or("none", HostKeyAlg::name);
     negotiated.ignore_guessed_packet = remote.first_kex_packet_follows
-        && (remote.kex.first().map(String::as_str) != Some(kex_name)
-            || remote.host_key.first().map(String::as_str) != Some(host_name));
+        && (client.kex.first() != server.kex.first()
+            || client.host_key.first() != server.host_key.first());
     Ok(negotiated)
 }
 
@@ -500,6 +507,27 @@ mod tests {
             (selected.mac_c2s, selected.mac_s2c),
             (Some(MacAlg::HmacSha256Etm), None)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn guess_uses_both_peer_preferences_unless_using_microsoft_compatibility() -> Result<()> {
+        let server = KexInit::local(true, Security::Encrypted, &[HostKeyAlg::RsaSha512])?;
+        let mut client = csharp(false)?;
+        client.first_kex_packet_follows = true;
+        client.kex.swap(0, 1);
+        let mut negotiated = negotiate(true, Security::Encrypted, &server, &client, true)?;
+        assert_eq!(negotiated.kex, NegotiatedKex::Alg(KexAlg::EcdhNistp256));
+        assert!(negotiated.ignore_guessed_packet);
+        negotiated.use_kex_only_guess(&client);
+        assert!(!negotiated.ignore_guessed_packet);
+
+        client.kex.swap(0, 1);
+        client.host_key.insert(0, "ecdsa-sha2-nistp384".into());
+        let mut negotiated = negotiate(true, Security::Encrypted, &server, &client, true)?;
+        assert!(negotiated.ignore_guessed_packet);
+        negotiated.use_kex_only_guess(&client);
+        assert!(!negotiated.ignore_guessed_packet);
         Ok(())
     }
 }

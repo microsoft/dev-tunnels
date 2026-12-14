@@ -11,17 +11,66 @@ env:
 
 jobs:
   build:
-
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - os: ubuntu-latest
+          name: build
+        - os: macos-latest
+          name: build (macOS)
+        - os: windows-latest
+          name: build (Windows)
+    defaults:
+      run:
+        working-directory: rs
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: Select system OpenSSL on macOS
+      if: runner.os == 'macOS'
+      run: echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+    - name: Install OpenSSL on Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        vcpkg install openssl:x64-windows-static-md --classic
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
+        "VCPKGRS_TRIPLET=x64-windows-static-md" >> $env:GITHUB_ENV
     - name: Build
-      run: cargo build --locked --features connections --verbose --manifest-path=rs/Cargo.toml
+      run: cargo build --locked --features connections
     - name: Run tests
-      run: cargo test --locked --workspace --features connections --verbose --manifest-path=rs/Cargo.toml
+      run: cargo test --locked --workspace --features connections
+    - name: Test management-only SDK
+      if: runner.os == 'Linux'
+      run: cargo test --locked --no-default-features
+    - name: Test vendored OpenSSL
+      if: runner.os == 'Linux'
+      run: cargo test --locked --workspace --features connections,vendored-openssl
     - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
       with:
         dotnet-version: '10.0.x'
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      with:
+        node-version: '26.15.0'
     - name: Test legacy relay interoperability over TLS WebSocket
-      run: cargo test --locked --features connections --manifest-path=rs/Cargo.toml --lib legacy_outer_ssh -- --ignored
+      run: cargo test --locked --features connections --lib legacy_outer_ssh -- --ignored
+    - name: Build interoperability peers
+      shell: pwsh
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        cargo build --locked -p tunnels-ssh --example interop_peer
+        cargo build --locked --features connections --example relay_interop
+        dotnet build ssh/interop/dotnet/SshInteropPeer.csproj
+        npm install --no-package-lock --prefix ssh/interop/node
+    - name: Test C# and TypeScript SSH interoperability
+      shell: pwsh
+      run: ./ssh/interop/run.ps1 -AllowUnavailableDotnetAlgorithms:(!$IsWindows)
+    - name: Test the actual C# SDK host
+      shell: pwsh
+      run: |
+        ./ssh/interop/sdk-host/Build.ps1
+        ./ssh/interop/sdk-host/Run.ps1

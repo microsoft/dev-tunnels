@@ -26,6 +26,10 @@ pub const MAX_PACKET_LEN: usize = 256 * 1024;
 /// Largest payload `PacketEncoder::encode` accepts.
 pub const MAX_PAYLOAD_LEN: usize = MAX_PACKET_LEN - 64;
 
+// Four length bytes, one padding-length byte, up to 19 bytes of AES
+// alignment padding, and up to a 64-byte SHA-512 MAC.
+pub(crate) const MAX_FRAMING_OVERHEAD: usize = 4 + 1 + 19 + 64;
+
 /// Hard per-direction, per-key packet cap, below sequence-number wrap
 /// (RFC 4344 section 3.1). Cleartext epochs are exempt.
 pub const MAX_PACKETS_PER_KEY: u64 = 1 << 31;
@@ -64,18 +68,7 @@ impl PacketEncoder {
         if payload.is_empty() || payload.len() > MAX_PAYLOAD_LEN {
             return Err(Error::Protocol("invalid outgoing payload length"));
         }
-        let block = self.protection.block_size();
-        let aligned = 1
-            + payload.len()
-            + if self.protection.separate_length() {
-                0
-            } else {
-                4
-            };
-        let mut padding = block - aligned % block;
-        if padding < 4 {
-            padding += block;
-        }
+        let padding = self.padding_len(payload.len());
         let length = 1 + payload.len() + padding;
         if length > MAX_PACKET_LEN {
             return Err(Error::Protocol("outgoing packet too large"));
@@ -133,6 +126,27 @@ impl PacketEncoder {
         self.counters.record(packet.len());
         out.extend_from_slice(&packet);
         Ok(())
+    }
+
+    pub(crate) fn wire_len(&self, payload_len: usize) -> usize {
+        5 + payload_len + self.padding_len(payload_len) + self.protection.tag_len()
+    }
+
+    fn padding_len(&self, payload_len: usize) -> usize {
+        let block = self.protection.block_size();
+        let aligned = 1
+            + payload_len
+            + if self.protection.separate_length() {
+                0
+            } else {
+                4
+            };
+        let padding = block - aligned % block;
+        if padding < 4 {
+            padding + block
+        } else {
+            padding
+        }
     }
 
     /// Switches to new keys (after sending NEWKEYS) and resets the rekey

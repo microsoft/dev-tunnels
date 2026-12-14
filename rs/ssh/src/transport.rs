@@ -11,7 +11,7 @@ use crate::crypto::{
 };
 use crate::error::{DisconnectReason, Error, Result};
 use crate::kexinit::{self, KexInit, Negotiated, NegotiatedKex, Security};
-use crate::packet::{PacketDecoder, PacketEncoder};
+use crate::packet::{PacketDecoder, PacketEncoder, MAX_FRAMING_OVERHEAD};
 use crate::wire::{msg, Reader, Writer};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -140,14 +140,17 @@ impl Transport {
     /// initiates one (observed with 3.12.42). Peer-initiated rotation is
     /// accepted; otherwise the hard per-key lifetimes end the session.
     pub fn can_initiate_rekey(&self) -> bool {
-        const NO_PEER_REKEY: [&[u8]; 2] = [
+        self.security == Security::Encrypted && !self.is_dev_tunnels_peer()
+    }
+
+    fn is_dev_tunnels_peer(&self) -> bool {
+        const DEV_TUNNELS_VERSIONS: [&[u8]; 2] = [
             b"SSH-2.0-Microsoft.DevTunnels.Ssh_",
             b"SSH-2.0-dev-tunnels-ssh_",
         ];
-        self.security == Security::Encrypted
-            && !NO_PEER_REKEY
-                .iter()
-                .any(|prefix| self.remote_version.starts_with(prefix))
+        DEV_TUNNELS_VERSIONS
+            .iter()
+            .any(|prefix| self.remote_version.starts_with(prefix))
     }
 
     pub fn rekey_due(&self, bytes: u64, packets: u64, time: Option<Duration>) -> bool {
@@ -193,7 +196,7 @@ impl Transport {
 
     fn encode_packet(&mut self, payload: &[u8], ticket: Option<u64>) -> Result<()> {
         // A peer may request responses without ever reading them.
-        if self.queued_bytes() > HIGH_WATER * 4 {
+        if self.queued_bytes() + self.encoder.wire_len(payload.len()) > HIGH_WATER * 4 {
             return Err(Error::Protocol("excessive pending SSH output"));
         }
         let mut packet = Vec::new();
@@ -224,10 +227,12 @@ impl Transport {
             .as_ref()
             .map_or(false, |state| !state.sent_newkeys)
         {
-            if self.queued_bytes() + payload.len() > HIGH_WATER * 4 {
+            // The new keys may use a different cipher or a longer MAC.
+            let reserved = payload.len() + MAX_FRAMING_OVERHEAD;
+            if self.queued_bytes() + reserved > HIGH_WATER * 4 {
                 return Err(Error::Protocol("excessive deferred SSH output"));
             }
-            self.deferred_bytes += payload.len();
+            self.deferred_bytes += reserved;
             self.deferred.push_back(DeferredPacket {
                 bytes: payload,
                 ticket,
@@ -241,7 +246,7 @@ impl Transport {
 
     fn flush_deferred(&mut self) -> Result<()> {
         while let Some(packet) = self.deferred.pop_front() {
-            self.deferred_bytes -= packet.bytes.len();
+            self.deferred_bytes -= packet.bytes.len() + MAX_FRAMING_OVERHEAD;
             self.encode_packet(&packet.bytes, Some(packet.ticket))?;
         }
         Ok(())
@@ -273,13 +278,16 @@ impl Transport {
                 return Err(Error::Protocol("duplicate KEXINIT"));
             }
             let remote = KexInit::parse(payload)?;
-            let negotiated = kexinit::negotiate(
+            let mut negotiated = kexinit::negotiate(
                 self.is_server,
                 self.security,
                 &state.local,
                 &remote,
                 state.initial,
             )?;
+            if self.is_server && self.is_dev_tunnels_peer() {
+                negotiated.use_kex_only_guess(&remote);
+            }
             if state.initial {
                 self.strict = negotiated.strict_kex;
                 if self.strict && sequence != 0 {
@@ -606,4 +614,47 @@ pub(crate) fn io_error(error: Error) -> std::io::Error {
         _ => std::io::ErrorKind::Other,
     };
     std::io::Error::new(kind, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{
+        cipher::{CipherAlg, MacAlg},
+        secret::Secret,
+    };
+
+    #[test]
+    fn pending_rekey_reserves_framing_for_short_writes() -> Result<()> {
+        for (cipher, mac) in [
+            (CipherAlg::Aes256Gcm, None),
+            (CipherAlg::Aes256Ctr, Some(MacAlg::HmacSha512)),
+        ] {
+            let mut transport = Transport::new(Security::Encrypted, false, None, None);
+            transport.start_kex(false)?;
+            let already_encoded = transport.output_bytes;
+            let mut data = Writer::message(msg::CHANNEL_DATA);
+            data.u32(0).string(b"x");
+            let data = data.into_inner();
+            for _ in 0..128 {
+                transport.send(data.clone())?;
+            }
+            let reserved = transport.queued_bytes();
+            transport.encoder.set_keys(DirectionKeys {
+                cipher,
+                mac,
+                iv: Secret::new(vec![1; cipher.iv_len()]),
+                key: Secret::new(vec![2; cipher.key_len()]),
+                mac_key: mac.map(|alg| Secret::new(vec![3; alg.key_len()])),
+            })?;
+            transport.flush_deferred()?;
+            assert!(transport.queued_bytes() <= reserved);
+            assert_eq!(transport.deferred_bytes, 0);
+            assert_eq!(
+                transport.queued_bytes(),
+                already_encoded + 128 * transport.encoder.wire_len(data.len())
+            );
+        }
+        Ok(())
+    }
 }
