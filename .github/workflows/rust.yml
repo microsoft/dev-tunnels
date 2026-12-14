@@ -57,6 +57,8 @@ jobs:
       with:
         node-version: '26.15.0'
     - name: Test legacy relay interoperability over TLS WebSocket
+      # Schannel does not support the fixture's ephemeral TLS private key.
+      if: runner.os != 'Windows'
       run: cargo test --locked --features connections --lib legacy_outer_ssh -- --ignored
     - name: Build interoperability peers
       shell: pwsh

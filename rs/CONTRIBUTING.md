@@ -42,6 +42,8 @@ The Rust workflow also runs the [forced-algorithm C# and TypeScript matrix](ssh/
 and the [actual C# SDK host probe](ssh/interop/sdk-host/README.md) on Linux,
 macOS, and Windows. The matrix reports algorithms unavailable in the C# peer
 as skipped on Linux and macOS; Windows requires those cases to pass.
+The separate TLS relay test runs on Linux and macOS because its ephemeral
+certificate key is not supported by [Schannel](https://learn.microsoft.com/dotnet/core/extensions/sslstream-troubleshooting#handshake-failed-with-ephemeral-keys).
 Use the target application's OpenSSL provider for release validation where
 a FIPS provider is required. System and vendored build checks do not establish
 FIPS validation.
