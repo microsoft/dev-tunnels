@@ -391,10 +391,7 @@ mod test {
         tokio::spawn(async move {
             let mut i = 0;
             while i < input_len {
-                let next = std::cmp::min(
-                    input_len,
-                    i + (rand::thread_rng().next_u32() % 100000) as usize,
-                );
+                let next = std::cmp::min(input_len, i + (rand::rng().next_u32() % 100000) as usize);
                 write
                     .write_all(&input_dup[i..next])
                     .await

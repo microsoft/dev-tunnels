@@ -8,6 +8,46 @@ dotnet build --no-incremental
 
 We then have some end-to-end tests in the management client. These can be executed by first setting a the `TUNNEL_TEST_CLIENT_ID` to some valid AAD app ID, and then running `cargo test --features end_to_end -- --nocapture`. The first time you run the tests, you will be prompted to log in with device code authentication.
 
+## Rust relay connections
+
+The `connections` feature uses the in-tree [`tunnels-ssh`](ssh/DESIGN.md) transport.
+Build with OpenSSL 3 or newer, or enable `vendored-openssl`. The host uses
+the existing `tunnel-relay-host` WebSocket subprotocol over TLS. The outer
+session relies on TLS; each client session inside it uses encrypted SSH with
+host-key verification. No relay service update is required.
+
+`PortConnection::recv` and `ForwardedPortConnection::recv` now return
+`Result<Option<Vec<u8>>, TunnelError>`. Handle `Err` separately from `Ok(None)`
+(clean EOF). `TunnelRelayDisconnected` now wraps `RelayError` instead of a
+`russh` error; use `RelayError::is_host_key_rejected` to detect a host-key
+rejection.
+
+Consume this SDK from Git or a checkout pinned to the intended revision.
+`tunnels-ssh` is an unpublished workspace dependency, and the `tunnels`
+manifest references it by path. This layout does not support publishing the
+SDK to crates.io. A registry release would first need both crates to be
+packageable, with a versioned transport dependency.
+
+Run the following from this directory. The TLS relay test uses .NET 10.
+These commands do not connect to the tunnel service.
+
+```shell
+cargo test --locked --workspace --features connections
+cargo test --locked --no-default-features
+cargo test --locked --workspace --features connections,vendored-openssl
+cargo test --locked --features connections --lib legacy_outer_ssh -- --ignored
+```
+
+The Rust workflow also runs the [forced-algorithm C# and TypeScript matrix](ssh/DESIGN.md#validation)
+and the [actual C# SDK host probe](ssh/interop/sdk-host/README.md) on Linux,
+macOS, and Windows. The matrix reports algorithms unavailable in the C# peer
+as skipped on Linux and macOS; Windows requires those cases to pass.
+The separate TLS relay test runs on Linux and macOS because its ephemeral
+certificate key is not supported by [Schannel](https://learn.microsoft.com/dotnet/core/extensions/sslstream-troubleshooting#handshake-failed-with-ephemeral-keys).
+Use the target application's OpenSSL provider for release validation where
+a FIPS provider is required. System and vendored build checks do not establish
+FIPS validation.
+
 ## Code Style and Formatting
 
 Before checking in, please run `cargo fmt` to format your changes (or use an IDE with a Rust analyzer to format your files).

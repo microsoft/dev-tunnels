@@ -676,18 +676,18 @@ impl TunnelManagementClient {
         ];
         const TUNNEL_ID_CHARS: &str = "bcdfghjklmnpqrstvwxz0123456789";
 
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut tunnel_id = String::new();
-        tunnel_id.push_str(ADJECTIVES[rng.gen_range(0..ADJECTIVES.len())]);
+        tunnel_id.push_str(ADJECTIVES[rng.random_range(0..ADJECTIVES.len())]);
         tunnel_id.push('-');
-        tunnel_id.push_str(NOUNS[rng.gen_range(0..NOUNS.len())]);
+        tunnel_id.push_str(NOUNS[rng.random_range(0..NOUNS.len())]);
         tunnel_id.push('-');
 
         for _ in 0..7 {
             tunnel_id.push(
                 TUNNEL_ID_CHARS
                     .chars()
-                    .nth(rng.gen_range(0..TUNNEL_ID_CHARS.len()))
+                    .nth(rng.random_range(0..TUNNEL_ID_CHARS.len()))
                     .unwrap(),
             );
         }

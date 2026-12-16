@@ -1,0 +1,12 @@
+{
+	"name": "dev-tunnels-ssh-node-interop-peer",
+	"version": "1.0.0",
+	"private": true,
+	"description": "Loopback-only black-box Dev Tunnels SSH interoperability peer",
+	"license": "MIT",
+	"type": "commonjs",
+	"dependencies": {
+		"@microsoft/dev-tunnels-ssh": "3.12.42",
+		"@microsoft/dev-tunnels-ssh-tcp": "3.12.42"
+	}
+}
