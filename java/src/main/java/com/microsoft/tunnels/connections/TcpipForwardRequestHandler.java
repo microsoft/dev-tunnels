@@ -4,6 +4,7 @@
 package com.microsoft.tunnels.connections;
 
 import java.net.BindException;
+import java.net.InetAddress;
 import java.util.Objects;
 import java.util.function.IntUnaryOperator;
 
@@ -24,6 +25,11 @@ import org.apache.sshd.common.util.net.SshdSocketAddress;
  * track the requested
  * port since the default implementation only keeps track of the local port.
  * </p>
+ *
+ * <p>
+ * The address in the request is ignored. Ports are always forwarded on the
+ * client's configured local forwarding address, which is loopback by default.
+ * </p>
  */
 class TcpipForwardRequestHandler extends AbstractConnectionServiceRequestHandler {
   public static final String REQUEST = "tcpip-forward";
@@ -39,9 +45,23 @@ class TcpipForwardRequestHandler extends AbstractConnectionServiceRequestHandler
 
   public ForwardedPortsCollection forwardedPorts;
 
+  private final String localForwardingHost;
+
   public TcpipForwardRequestHandler(ForwardedPortsCollection forwardedPorts) {
+    this(forwardedPorts, InetAddress.getLoopbackAddress().getHostAddress());
+  }
+
+  /**
+   * Creates a handler that forwards ports on the specified local address.
+   *
+   * @param forwardedPorts collection that tracks forwarded ports.
+   * @param localForwardingHost local address on which forwarded ports listen.
+   */
+  public TcpipForwardRequestHandler(
+      ForwardedPortsCollection forwardedPorts, String localForwardingHost) {
     super();
     this.forwardedPorts = forwardedPorts;
+    this.localForwardingHost = Objects.requireNonNull(localForwardingHost, "localForwardingHost");
   }
 
   @Override
@@ -54,8 +74,12 @@ class TcpipForwardRequestHandler extends AbstractConnectionServiceRequestHandler
     Forwarder forwarder = Objects.requireNonNull(
         connectionService.getForwarder(), "No TCP/IP forwarder");
 
-    String address = buffer.getString();
+    String requestedAddress = buffer.getString();
     int requested = buffer.getInt();
+    String address = localForwardingHost;
+    if (log.isDebugEnabled() && !address.equals(requestedAddress)) {
+      log.debug("Ignoring requested forwarding address {}; using {}", requestedAddress, address);
+    }
     int port = requested;
     SshdSocketAddress socketAddress = null;
     SshdSocketAddress bound = null;

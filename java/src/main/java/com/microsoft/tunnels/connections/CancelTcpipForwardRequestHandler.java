@@ -3,6 +3,7 @@
 
 package com.microsoft.tunnels.connections;
 
+import java.net.InetAddress;
 import java.util.Objects;
 import java.util.function.IntUnaryOperator;
 
@@ -37,9 +38,23 @@ class CancelTcpipForwardRequestHandler extends AbstractConnectionServiceRequestH
 
   private ForwardedPortsCollection forwardedPorts;
 
+  private final String localForwardingHost;
+
   public CancelTcpipForwardRequestHandler(ForwardedPortsCollection forwardedPorts) {
+    this(forwardedPorts, InetAddress.getLoopbackAddress().getHostAddress());
+  }
+
+  /**
+   * Creates a handler that cancels ports forwarded on the specified local address.
+   *
+   * @param forwardedPorts collection that tracks forwarded ports.
+   * @param localForwardingHost local address on which forwarded ports listen.
+   */
+  public CancelTcpipForwardRequestHandler(
+      ForwardedPortsCollection forwardedPorts, String localForwardingHost) {
     super();
     this.forwardedPorts = forwardedPorts;
+    this.localForwardingHost = Objects.requireNonNull(localForwardingHost, "localForwardingHost");
   }
 
   @Override
@@ -70,7 +85,10 @@ class CancelTcpipForwardRequestHandler extends AbstractConnectionServiceRequestH
         .findFirst()
         .orElse(null);
     if (forwardedPort != null) {
-      SshdSocketAddress localAddress = new SshdSocketAddress(address, port);
+      // The listener is on the local forwarding address and the local port, which
+      // can differ from the requested address and remote port.
+      SshdSocketAddress localAddress = new SshdSocketAddress(
+          localForwardingHost, forwardedPort.getLocalPort());
       forwarder.localPortForwardingCancelled(localAddress);
     } else {
       return Result.ReplyFailure;

@@ -10,6 +10,7 @@ import com.microsoft.tunnels.contracts.TunnelRelayTunnelEndpoint;
 import com.microsoft.tunnels.websocket.WebSocketServiceFactoryFactory;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.Duration;
@@ -17,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 
@@ -25,7 +27,6 @@ import org.apache.sshd.client.session.ClientSession;
 import org.apache.sshd.common.SshConstants;
 import org.apache.sshd.common.channel.RequestHandler;
 import org.apache.sshd.common.session.ConnectionService;
-import org.apache.sshd.server.forward.AcceptAllForwardingFilter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -59,12 +60,36 @@ public class TunnelRelayTunnelClient implements TunnelClient {
    */
   private ForwardedPortsCollection forwardedPorts = new ForwardedPortsCollection();
 
+  private InetAddress localForwardingHostAddress = InetAddress.getLoopbackAddress();
+
   public TunnelRelayTunnelClient() {
   }
 
   @Override
   public ForwardedPortsCollection getForwardedPorts() {
     return forwardedPorts;
+  }
+
+  /**
+   * Gets the local address on which forwarded ports listen. The default is the
+   * loopback address.
+   *
+   * @return the local forwarding host address.
+   */
+  public InetAddress getLocalForwardingHostAddress() {
+    return localForwardingHostAddress;
+  }
+
+  /**
+   * Sets the local address on which forwarded ports listen. The default is the
+   * loopback address. Set a different address, such as the wildcard address,
+   * only if other machines must reach the forwarded ports. Set this before
+   * connecting.
+   *
+   * @param address the local forwarding host address.
+   */
+  public void setLocalForwardingHostAddress(InetAddress address) {
+    this.localForwardingHostAddress = Objects.requireNonNull(address, "address");
   }
 
   @Override
@@ -145,9 +170,7 @@ public class TunnelRelayTunnelClient implements TunnelClient {
    */
   private SshClient createConfiguredSshClient(Tunnel tunnel, TunnelRelayTunnelEndpoint endpoint) {
     SshClient client = SshClient.setUpDefaultClient();
-    // Allows filtering based on request type or address. Currently allows all
-    // requests.
-    client.setForwardingFilter(AcceptAllForwardingFilter.INSTANCE);
+    configureSshClient(client, endpoint.hostPublicKeys);
     try {
       String accessToken = tunnel.accessTokens.get("connect");
       client.setIoServiceFactoryFactory(
@@ -161,6 +184,19 @@ public class TunnelRelayTunnelClient implements TunnelClient {
               + endpoint.clientRelayUri,
           e);
     }
+    return client;
+  }
+
+  /**
+   * Configures host key verification, the forwarding filter, and the port
+   * forwarding request handlers of an {@link SshClient}.
+   */
+  void configureSshClient(SshClient client, String[] hostPublicKeys) {
+    client.setServerKeyVerifier(new TunnelHostKeyVerifier(hostPublicKeys));
+
+    String localForwardingHost = localForwardingHostAddress.getHostAddress();
+    client.setForwardingFilter(new LocalForwardingFilter(localForwardingHost));
+
     // Add the handler for tcpip-forward requests. getGlobalRequestHandlers returns
     // an unmodifiable collection so we have to copy it.
     List<RequestHandler<ConnectionService>> oldGlobals = client.getGlobalRequestHandlers();
@@ -168,10 +204,9 @@ public class TunnelRelayTunnelClient implements TunnelClient {
     if (oldGlobals.size() > 0) {
       newGlobals.addAll(oldGlobals);
     }
-    newGlobals.add(new TcpipForwardRequestHandler(forwardedPorts));
-    newGlobals.add(new CancelTcpipForwardRequestHandler(forwardedPorts));
+    newGlobals.add(new TcpipForwardRequestHandler(forwardedPorts, localForwardingHost));
+    newGlobals.add(new CancelTcpipForwardRequestHandler(forwardedPorts, localForwardingHost));
     client.setGlobalRequestHandlers(newGlobals);
-    return client;
   }
 
   private List<TunnelEndpoint> groupEndpoints(Tunnel tunnel, String hostId) {
