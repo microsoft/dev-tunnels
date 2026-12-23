@@ -119,8 +119,7 @@ func (c *Client) Connect(ctx context.Context, hostID string) error {
 			accessToken = fmt.Sprintf("Tunnel %s", accessToken)
 		}
 		headers.Add("Authorization", accessToken)
-		c.logger.Printf(fmt.Sprintf("Authorization: %s", accessToken))
-
+		c.logger.Printf("Authorization: Tunnel <token>")
 	}
 
 	sock := newSocket(clientRelayURI, protocols, headers, nil)

@@ -79,6 +79,49 @@ func TestSuccessfulConnect(t *testing.T) {
 	}
 }
 
+func TestConnectDoesNotLogAccessToken(t *testing.T) {
+	const secret = "secret-token-value"
+	accessToken := "tunnel " + secret
+	relayServer, err := tunnelstest.NewRelayServer(
+		tunnelstest.WithAccessToken(accessToken),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hostURL := strings.Replace(relayServer.URL(), "http://", "ws://", 1)
+	tunnel := Tunnel{
+		AccessTokens: map[TunnelAccessScope]string{
+			TunnelAccessScopeConnect: accessToken,
+		},
+		Endpoints: []TunnelEndpoint{
+			{
+				HostID: "host1",
+				TunnelRelayTunnelEndpoint: TunnelRelayTunnelEndpoint{
+					ClientRelayURI: hostURL,
+				},
+			},
+		},
+	}
+
+	var logOutput bytes.Buffer
+	c, err := NewClient(log.New(&logOutput, "", 0), &tunnel, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Connect(context.Background(), ""); err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	defer c.Close()
+
+	if strings.Contains(logOutput.String(), secret) {
+		t.Errorf("log output contains the access token:\n%s", logOutput.String())
+	}
+	if !strings.Contains(logOutput.String(), "Authorization: Tunnel <token>") {
+		t.Errorf("log output does not contain the redacted authorization header:\n%s", logOutput.String())
+	}
+}
+
 func TestReturnsErrWithInvalidAccessToken(t *testing.T) {
 	accessToken := "access-token"
 	relayServer, err := tunnelstest.NewRelayServer(
