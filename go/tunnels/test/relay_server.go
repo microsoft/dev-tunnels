@@ -6,6 +6,7 @@ package tunnelstest
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,6 +39,7 @@ type RelayServer struct {
 	sshConfig   *ssh.ServerConfig
 	channels    map[string]channelHandler
 	accessToken string
+	hostKey     ssh.PublicKey
 
 	serverConn *ssh.ServerConn
 }
@@ -58,6 +60,7 @@ func NewRelayServer(opts ...RelayServerOption) (*RelayServer, error) {
 		return nil, fmt.Errorf("error parsing private key: %w", err)
 	}
 	server.sshConfig.AddHostKey(privateKey)
+	server.hostKey = privateKey.PublicKey()
 
 	server.httpServer = httptest.NewServer(http.HandlerFunc(makeConnection(server)))
 
@@ -122,6 +125,12 @@ func WithAccessToken(accessToken string) func(*RelayServer) {
 	return func(server *RelayServer) {
 		server.accessToken = accessToken
 	}
+}
+
+// HostPublicKey returns the server's SSH host public key in the format that
+// tunnel hosts publish in the tunnel endpoint (base64 of the SSH key blob).
+func (rs *RelayServer) HostPublicKey() string {
+	return base64.StdEncoding.EncodeToString(rs.hostKey.Marshal())
 }
 
 func (rs *RelayServer) URL() string {

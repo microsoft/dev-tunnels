@@ -35,6 +35,7 @@ type Client struct {
 	remoteForwardedPorts *remoteForwardedPorts
 
 	acceptLocalConnectionsForForwardedPorts bool
+	localForwardingHostAddress              string
 }
 
 var (
@@ -76,8 +77,17 @@ func NewClient(logger *log.Logger, tunnel *Tunnel, acceptLocalConnectionsForForw
 		endpoints:                               tunnel.Endpoints,
 		remoteForwardedPorts:                    newRemoteForwardedPorts(),
 		acceptLocalConnectionsForForwardedPorts: acceptLocalConnectionsForForwardedPorts,
+		localForwardingHostAddress:              tunnelssh.DefaultLocalForwardingHostAddress,
 	}
 	return c, nil
+}
+
+// SetLocalForwardingHostAddress sets the local address on which the client listens
+// for forwarded ports when acceptLocalConnectionsForForwardedPorts is true. The default
+// is the loopback address. Set a different address, such as "0.0.0.0", only if other
+// machines must reach the forwarded ports. Call this before Connect.
+func (c *Client) SetLocalForwardingHostAddress(address string) {
+	c.localForwardingHostAddress = address
 }
 
 func (c *Client) Connect(ctx context.Context, hostID string) error {
@@ -129,6 +139,8 @@ func (c *Client) Connect(ctx context.Context, hostID string) error {
 	}
 
 	c.ssh = tunnelssh.NewClientSSHSession(sock, c.remoteForwardedPorts, c.acceptLocalConnectionsForForwardedPorts, c.logger)
+	c.ssh.SetHostPublicKeys(tunnelEndpoint.HostPublicKeys)
+	c.ssh.SetLocalForwardingHostAddress(c.localForwardingHostAddress)
 	if err := c.ssh.Connect(ctx); err != nil {
 		return fmt.Errorf("failed to create ssh session: %w", err)
 	}

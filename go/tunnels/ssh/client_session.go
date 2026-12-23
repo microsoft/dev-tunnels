@@ -6,6 +6,8 @@ package tunnelssh
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -25,14 +27,24 @@ type portForwardingManager interface {
 	Add(port uint16)
 }
 
+// DefaultLocalForwardingHostAddress is the local address on which forwarded
+// ports listen unless SetLocalForwardingHostAddress sets a different address.
+const DefaultLocalForwardingHostAddress = "127.0.0.1"
+
+// ErrHostKeyVerificationFailed is returned when the host's SSH public key does
+// not match any of the host public keys published for the tunnel endpoint.
+var ErrHostKeyVerificationFailed = errors.New("host public key verification failed")
+
 type ClientSSHSession struct {
 	*SSHSession
-	pf              portForwardingManager
-	listenersMu     sync.Mutex
-	listeners       []net.Listener
-	channels        uint32
-	acceptLocalConn bool
-	forwardedPorts  map[uint16]uint16
+	pf                         portForwardingManager
+	listenersMu                sync.Mutex
+	listeners                  []net.Listener
+	channels                   uint32
+	acceptLocalConn            bool
+	forwardedPorts             map[uint16]uint16
+	hostPublicKeys             []string
+	localForwardingHostAddress string
 }
 
 func NewClientSSHSession(socket net.Conn, pf portForwardingManager, acceptLocalConn bool, logger *log.Logger) *ClientSSHSession {
@@ -41,11 +53,27 @@ func NewClientSSHSession(socket net.Conn, pf portForwardingManager, acceptLocalC
 			socket: socket,
 			logger: logger,
 		},
-		pf:              pf,
-		acceptLocalConn: acceptLocalConn,
-		listeners:       make([]net.Listener, 0),
-		forwardedPorts:  make(map[uint16]uint16),
+		pf:                         pf,
+		acceptLocalConn:            acceptLocalConn,
+		listeners:                  make([]net.Listener, 0),
+		forwardedPorts:             make(map[uint16]uint16),
+		localForwardingHostAddress: DefaultLocalForwardingHostAddress,
 	}
+}
+
+// SetHostPublicKeys sets the host public keys published for the tunnel
+// endpoint. Connect verifies the host's SSH key against these keys. Call this
+// before Connect.
+func (s *ClientSSHSession) SetHostPublicKeys(hostPublicKeys []string) {
+	s.hostPublicKeys = hostPublicKeys
+}
+
+// SetLocalForwardingHostAddress sets the local address on which forwarded
+// ports listen. The default is DefaultLocalForwardingHostAddress (loopback).
+// Set a different address, such as "0.0.0.0", only if other machines must
+// reach the forwarded ports. Call this before Connect.
+func (s *ClientSSHSession) SetLocalForwardingHostAddress(address string) {
+	s.localForwardingHostAddress = address
 }
 
 func (s *ClientSSHSession) Connect(ctx context.Context) error {
@@ -55,10 +83,7 @@ func (s *ClientSSHSession) Connect(ctx context.Context) error {
 		User:    "tunnel",
 		Timeout: 10 * time.Second,
 
-		// TODO: Validate host public keys match those published to the service?
-		// For now, the assumption is only a host with access to the tunnel can get a token
-		// that enables listening for tunnel connections.
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: s.verifyHostKey,
 	}
 
 	sshClientConn, chans, reqs, err := ssh.NewClientConn(s.socket, "", &clientConfig)
@@ -85,6 +110,31 @@ func (s *ClientSSHSession) Connect(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// verifyHostKey verifies the host's SSH public key against the host public keys
+// published for the tunnel endpoint. The behavior matches the C# and TypeScript
+// clients: verification is skipped only when no keys are provided (nil).
+func (s *ClientSSHSession) verifyHostKey(hostname string, remote net.Addr, key ssh.PublicKey) error {
+	hostKey := base64.StdEncoding.EncodeToString(key.Marshal())
+
+	if s.hostPublicKeys == nil {
+		s.logger.Printf("Host identity could not be verified because no public keys were provided.")
+		s.logger.Printf("Host key: %s", hostKey)
+		return nil
+	}
+
+	for _, publicKey := range s.hostPublicKeys {
+		if publicKey == hostKey {
+			s.logger.Printf("Verified host identity with public key %s", hostKey)
+			return nil
+		}
+	}
+
+	s.logger.Printf("Host public key verification failed.")
+	s.logger.Printf("Host key: %s", hostKey)
+	s.logger.Printf("Expected key(s): %s", strings.Join(s.hostPublicKeys, ", "))
+	return ErrHostKeyVerificationFailed
 }
 
 func (s *ClientSSHSession) handleGlobalRequests(incoming <-chan *ssh.Request) {
@@ -141,7 +191,7 @@ func (s *ClientSSHSession) forwardPort(ctx context.Context, port uint16) error {
 	var i uint16 = 0
 	for i < 10 {
 		portNum := port + i
-		innerListener, err := net.Listen("tcp4", fmt.Sprintf(":%d", portNum))
+		innerListener, err := s.listen(portNum)
 		if err == nil {
 			listener = innerListener
 			break
@@ -149,12 +199,17 @@ func (s *ClientSSHSession) forwardPort(ctx context.Context, port uint16) error {
 		i++
 	}
 	if listener == nil {
-		innerListener, err := net.Listen("tcp4", ":0")
+		innerListener, err := s.listen(0)
 		if err != nil {
 			return fmt.Errorf("error creating listener: %w", err)
 		}
 		listener = innerListener
 	}
+
+	// Track the listener now, so that Close closes it even if it never accepts a connection.
+	s.listenersMu.Lock()
+	s.listeners = append(s.listeners, listener)
+	s.listenersMu.Unlock()
 	addressSlice := strings.Split(listener.Addr().String(), ":")
 	portNum, err := strconv.ParseUint(addressSlice[len(addressSlice)-1], 10, 16)
 	if err != nil {
@@ -185,9 +240,6 @@ func (s *ClientSSHSession) forwardPort(ctx context.Context, port uint16) error {
 				sendError(err)
 				return
 			}
-			s.listenersMu.Lock()
-			s.listeners = append(s.listeners, listener)
-			s.listenersMu.Unlock()
 
 			go func() {
 				if err := s.handleConnection(ctx, conn, port); err != nil {
@@ -198,6 +250,11 @@ func (s *ClientSSHSession) forwardPort(ctx context.Context, port uint16) error {
 	}()
 
 	return awaitError(ctx, errc)
+}
+
+// listen listens on the local forwarding host address and the specified port.
+func (s *ClientSSHSession) listen(port uint16) (net.Listener, error) {
+	return net.Listen("tcp", net.JoinHostPort(s.localForwardingHostAddress, strconv.Itoa(int(port))))
 }
 
 func (s *ClientSSHSession) handleConnection(ctx context.Context, conn io.ReadWriteCloser, port uint16) (err error) {
@@ -277,8 +334,10 @@ func (s *ClientSSHSession) Close() error {
 	if s.socket != nil {
 		s.socket.Close()
 	}
+	s.listenersMu.Lock()
 	for _, listener := range s.listeners {
 		listener.Close()
 	}
+	s.listenersMu.Unlock()
 	return nil
 }
