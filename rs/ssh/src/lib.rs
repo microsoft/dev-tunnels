@@ -32,7 +32,7 @@ pub mod client;
 pub mod server;
 
 pub use channel::{Channel, ChannelReader, ChannelWriter};
-pub use crypto::hostkey::{HostKeyPair, PublicKey};
+pub use crypto::hostkey::{HostKeyAlg, HostKeyPair, PublicKey};
 pub use error::{ChannelOpenFailure, DisconnectReason, Error, Result};
 pub use kexinit::Security;
 pub use session::{

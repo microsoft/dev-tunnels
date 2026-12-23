@@ -75,13 +75,21 @@ function Test-RustClientToDotnetServer([string]$name, [string[]]$algs) {
     }
 }
 
-function Test-DotnetClientToRustServer([string]$name, [string[]]$algs) {
+# Returns the host keys that a Rust server peer printed before READY, in offer order.
+function Get-HostKeys($peer) {
+    # The leading comma keeps a single key as an array; otherwise indexing returns one character.
+    , @(Select-String -Path $peer.Out -Pattern '^HOSTKEY (\S+)' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+}
+
+# $serverKeys selects the Rust server's host keys (see interop_peer.rs); $expectKey is the index of
+# the key that the client must select and validate.
+function Test-DotnetClientToRustServer([string]$name, [string[]]$algs, [string]$serverKeys = 'rsa', [int]$expectKey = 0) {
     if (Skip-UnavailableDotnetCase $name $algs) { return }
     Invoke-Case $name {
-        $server = Start-Peer "$name-rs" $RustPeer @('server', '0')
+        $server = Start-Peer "$name-rs" $RustPeer @('server', '0', $serverKeys)
         try {
-            $key = (Wait-Line $server '^HOSTKEY (\S+)').Groups[1].Value
             $port = (Wait-Line $server '^READY (\d+)').Groups[1].Value
+            $key = (Get-HostKeys $server)[$expectKey]
             $client = Start-Peer "$name-cs" 'dotnet' (@($DotnetPeer, 'client', '--port', $port, '--expect-host-key', $key, '--bytes', $Bytes) + $algs + $traceArg)
             Wait-PeerExit $client
             Wait-Line $client '^HOSTKEY_VALIDATION MATCH' 1 | Out-Null
@@ -90,7 +98,8 @@ function Test-DotnetClientToRustServer([string]$name, [string[]]$algs) {
     }
 }
 
-# Host role: Rust tunnel host behind an emulated relay, reached by a C# tunnel client.
+# Host role: Rust tunnel host (ECDSA P-384 host key, like RelayTunnelHost) behind an emulated relay,
+# reached by a C# tunnel client.
 Invoke-Case 'rust-tunnel-host<-dotnet-relay+client' {
     $relay = Start-Peer 'relay-cs' 'dotnet' (@($DotnetPeer, 'relay-emulator', '--port', '0', '--echo-port', '8080', '--bytes', $Bytes, '--timeout', '90') + $traceArg)
     try {
@@ -124,14 +133,29 @@ Test-DotnetClientToRustServer 'dotnet-client->rust-server[kex-guess+diffie-hellm
 Test-DotnetClientToRustServer 'dotnet-client->rust-server[kex-guess+rsa-sha2-256]' @('--kex-guess', 'true', '--pk', 'rsa-sha2-256')
 foreach ($pk in @('ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp256')) {
     Test-RustClientToDotnetServer "rust-client->dotnet-host[$pk]" @('--pk', $pk)
+    Test-DotnetClientToRustServer "dotnet-client->rust-server[$pk]" @('--pk', $pk) $pk
 }
 
-function Test-NodeClientToRustServer([string]$name) {
+# A Rust server with ECDSA and RSA host keys signs with the key that matches the client's choice.
+Test-DotnetClientToRustServer 'dotnet-client->rust-server[ecdsa+rsa:ecdsa-sha2-nistp384]' @('--pk', 'ecdsa-sha2-nistp384') 'ecdsa+rsa' 0
+Test-DotnetClientToRustServer 'dotnet-client->rust-server[ecdsa+rsa:rsa-sha2-512]' @('--pk', 'rsa-sha2-512') 'ecdsa+rsa' 1
+Test-DotnetClientToRustServer 'dotnet-client->rust-server[ecdsa+rsa:kex-guess+ecdsa-sha2-nistp384]' @('--kex-guess', 'true', '--pk', 'ecdsa-sha2-nistp384') 'ecdsa+rsa' 0
+Invoke-Case 'rust-tunnel-host[ecdsa+rsa]<-dotnet-relay+client' {
+    $relay = Start-Peer 'relay-dual-cs' 'dotnet' (@($DotnetPeer, 'relay-emulator', '--port', '0', '--echo-port', '8080', '--bytes', $Bytes, '--timeout', '90') + $traceArg)
+    try {
+        $port = (Wait-Line $relay '^READY (\d+)').Groups[1].Value
+        $hostPeer = Start-Peer 'relay-dual-rs' $RustPeer @('tunnel-host', $port, '8080', 'ecdsa+rsa')
+        Wait-PeerExit $relay
+        Wait-Line $relay "^ECHO_OK $Bytes" 1 | Out-Null
+    } finally { Stop-Peer $relay; if ($hostPeer) { Stop-Peer $hostPeer } }
+}
+
+function Test-NodeClientToRustServer([string]$name, [string]$serverKeys = 'rsa') {
     Invoke-Case $name {
-        $server = Start-Peer "$name-rs" $RustPeer @('server', '0')
+        $server = Start-Peer "$name-rs" $RustPeer @('server', '0', $serverKeys)
         try {
-            $key = (Wait-Line $server '^HOSTKEY (\S+)').Groups[1].Value
             $port = (Wait-Line $server '^READY (\d+)').Groups[1].Value
+            $key = (Get-HostKeys $server)[0]
             $client = Start-Peer "$name-ts" 'node' (@($NodePeer, 'client', '--port', $port, '--expect-host-key', $key, '--bytes', $Bytes, '--hold', '3') + $traceArg)
             Wait-PeerExit $client
             Wait-Line $client '^HOSTKEY_VALIDATION MATCH' 1 | Out-Null
@@ -154,6 +178,9 @@ function Test-RustClientToNodeServer([string]$name) {
 }
 
 Test-NodeClientToRustServer 'node-client->rust-server'
+foreach ($pk in @('ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp256')) {
+    Test-NodeClientToRustServer "node-client->rust-server[$pk]" $pk
+}
 Test-RustClientToNodeServer 'rust-client->node-server'
 
 # A low rekey threshold on the Rust peer: Microsoft.DevTunnels.Ssh disconnects when its peer starts a
