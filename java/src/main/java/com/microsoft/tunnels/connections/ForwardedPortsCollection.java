@@ -6,6 +6,7 @@ package com.microsoft.tunnels.connections;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * An unmodifiable list of {@link ForwardedPort}s.
@@ -14,7 +15,12 @@ import java.util.List;
  */
 public class ForwardedPortsCollection extends AbstractList<ForwardedPort> {
   private List<ForwardedPortEventListener> listeners = new ArrayList<ForwardedPortEventListener>();
-  private List<ForwardedPort> ports = new ArrayList<ForwardedPort>();
+  private final List<ForwardedPort> ports = new CopyOnWriteArrayList<>();
+
+  // Connections are accepted on I/O threads while SSH requests update the list.
+  ForwardedPort findByLocalPort(int localPort) {
+    return ports.stream().filter(p -> p.getLocalPort() == localPort).findFirst().orElse(null);
+  }
 
   public ForwardedPort get(int i) {
     return ports.get(i);
