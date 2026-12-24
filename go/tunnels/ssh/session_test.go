@@ -6,10 +6,38 @@ package tunnelssh
 import (
 	"context"
 	"errors"
+	"io"
+	"log"
+	"net"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
+
+func TestForwardPortAfterClose(t *testing.T) {
+	s := NewClientSSHSession(nil, nil, true, log.New(io.Discard, "", 0))
+	probe, err := s.listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := probe.Addr().(*net.TCPAddr)
+	probe.Close()
+	s.Close()
+
+	// Simulate a forwarding goroutine that starts after shutdown.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	defer s.Close()
+	if err := s.forwardPort(ctx, uint16(addr.Port)); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.ListenTCP("tcp", addr)
+	if err != nil {
+		t.Fatalf("forwarded port still in use after shutdown: %v", err)
+	}
+	listener.Close()
+}
 
 type mockActivator struct {
 	ActivateFunc func(context.Context, *Session) error
