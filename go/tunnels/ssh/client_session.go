@@ -40,6 +40,7 @@ type ClientSSHSession struct {
 	pf                         portForwardingManager
 	listenersMu                sync.Mutex
 	listeners                  []net.Listener
+	listenersClosed            bool
 	channels                   uint32
 	acceptLocalConn            bool
 	forwardedPorts             map[uint16]uint16
@@ -208,6 +209,10 @@ func (s *ClientSSHSession) forwardPort(ctx context.Context, port uint16) error {
 
 	// Track the listener now, so that Close closes it even if it never accepts a connection.
 	s.listenersMu.Lock()
+	if s.listenersClosed {
+		s.listenersMu.Unlock()
+		return listener.Close()
+	}
 	s.listeners = append(s.listeners, listener)
 	s.listenersMu.Unlock()
 	addressSlice := strings.Split(listener.Addr().String(), ":")
@@ -335,6 +340,7 @@ func (s *ClientSSHSession) Close() error {
 		s.socket.Close()
 	}
 	s.listenersMu.Lock()
+	s.listenersClosed = true
 	for _, listener := range s.listeners {
 		listener.Close()
 	}
