@@ -388,10 +388,10 @@ mod tests {
     fn ed25519_client_offer_respects_provider_policy() -> Result<()> {
         let client = KexInit::local(false, Security::Encrypted, HostKeyAlg::ALL)?;
         let mut expected = vec![
-            "rsa-sha2-512",
-            "rsa-sha2-256",
             "ecdsa-sha2-nistp384",
             "ecdsa-sha2-nistp256",
+            "rsa-sha2-512",
+            "rsa-sha2-256",
         ];
         if ed25519_available() {
             expected.push("ssh-ed25519");
@@ -436,7 +436,13 @@ mod tests {
                 negotiate(is_server, Security::Encrypted, &local, &remote, true)?,
                 Negotiated {
                     kex: NegotiatedKex::Alg(KexAlg::EcdhNistp384),
-                    host_key: Some(HostKeyAlg::RsaSha512),
+                    // The client's preference wins: Rust prefers ECDSA, and
+                    // older C# clients prefer RSA.
+                    host_key: Some(if is_server {
+                        HostKeyAlg::RsaSha512
+                    } else {
+                        HostKeyAlg::EcdsaNistp384
+                    }),
                     cipher_c2s: Some(CipherAlg::Aes256Gcm),
                     cipher_s2c: Some(CipherAlg::Aes256Gcm),
                     mac_c2s: None,

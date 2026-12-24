@@ -28,8 +28,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tunnels_ssh::{
     client::{self, ClientConfig},
     server::{self, ServerConfig},
-    Channel, ChannelOpenFailure, ChannelReader, ChannelWriter, DisconnectReason, HostKeyPair,
-    Incoming, Security, Session,
+    Channel, ChannelOpenFailure, ChannelReader, ChannelWriter, DisconnectReason, HostKeyAlg,
+    HostKeyPair, Incoming, Security, Session,
 };
 use uuid::Uuid;
 
@@ -147,8 +147,7 @@ impl RelayTunnelHost {
             ports_tx,
             ports_rx,
             mgmt,
-            host_keypair: HostKeyPair::generate_rsa(2048)
-                .expect("expected to generate rsa keypair"),
+            host_keypair: generate_host_keypair(),
         }
     }
 
@@ -428,12 +427,20 @@ fn build_host_websocket_request(
     Ok(request)
 }
 
+/// Generates the host key: ECDSA P-384, the same key type as the C# and
+/// TypeScript SDK hosts.
+fn generate_host_keypair() -> HostKeyPair {
+    HostKeyPair::generate_ecdsa(HostKeyAlg::EcdsaNistp384)
+        .expect("expected to generate ecdsa keypair")
+}
+
 /// Encodes the host's public key(s) for advertisement in a TunnelEndpoint.
 ///
 /// We use the canonical SSH wire-format encoding of the public key (for RSA,
 /// this is the "ssh-rsa" blob, regardless of which signature-hash variant the
-/// peer negotiates). This is the same form `RelayTunnelClient` compares
-/// against using `PublicKey::to_base64()` during key exchange.
+/// peer negotiates; for ECDSA P-384, the "ecdsa-sha2-nistp384" blob). This is
+/// the same form `RelayTunnelClient` compares against using
+/// `PublicKey::to_base64()` during key exchange.
 fn encode_host_public_keys(keypair: &HostKeyPair) -> Vec<String> {
     vec![keypair.public_key().to_base64()]
 }
@@ -1325,8 +1332,9 @@ mod tests {
     }
 
     #[test]
-    fn encodes_rsa_public_key_in_canonical_ssh_wire_form() {
-        let keypair = HostKeyPair::generate_rsa(2048).expect("generate rsa keypair");
+    fn host_key_is_ecdsa_in_canonical_ssh_wire_form() {
+        let keypair = generate_host_keypair();
+        assert_eq!(keypair.public_key().key_type(), "ecdsa-sha2-nistp384");
         assert_eq!(
             encode_host_public_keys(&keypair),
             vec![keypair.public_key().to_base64()]

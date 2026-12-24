@@ -7,9 +7,10 @@
 //! Modes:
 //! - `client <port> <host-key-b64> <bytes>`: connects as a tunnel client,
 //!   opens `direct-tcpip` to port 8080 and verifies an echo.
-//! - `server <port>`: listens for one encrypted session and echoes every
-//!   accepted channel; prints `HOSTKEY <b64>` and `READY <port>`.
-//! - `tunnel-host <port> <echo-port>`: connects to a relay emulator with
+//! - `server <port> [host-keys]`: listens for one encrypted session and
+//!   echoes every accepted channel; prints `HOSTKEY <b64>` for each host key
+//!   and then `READY <port>`.
+//! - `tunnel-host <port> <echo-port> [host-keys]`: connects to a relay emulator with
 //!   `Security::None`, serves an inner SSH server on each
 //!   `client-ssh-session-stream` channel, forwards `<echo-port>` and echoes
 //!   forwarded connections, like `RelayTunnelHost`.
@@ -18,7 +19,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tunnels_ssh::{client, server, Channel, HostKeyPair, Incoming, Security, Session};
+use tunnels_ssh::{client, server, Channel, HostKeyAlg, HostKeyPair, Incoming, Security, Session};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -43,10 +44,34 @@ async fn run(args: Vec<String>) -> Result<(), BoxError> {
     let arg = |i: usize| args.get(i).cloned().ok_or("missing argument");
     match arg(0)?.as_str() {
         "client" => run_client(arg(1)?.parse()?, arg(2)?, arg(3)?.parse()?).await,
-        "server" => run_server(arg(1)?.parse()?).await,
-        "tunnel-host" => run_tunnel_host(arg(1)?.parse()?, arg(2)?.parse()?).await,
+        "server" => run_server(arg(1)?.parse()?, host_keys(args.get(2), "rsa")?).await,
+        "tunnel-host" => {
+            let keys = host_keys(args.get(3), "ecdsa-sha2-nistp384")?;
+            run_tunnel_host(arg(1)?.parse()?, arg(2)?.parse()?, keys).await
+        }
         _ => Err("unknown mode".into()),
     }
+}
+
+/// Host keys for server modes: `rsa`, `ecdsa-sha2-nistp384`,
+/// `ecdsa-sha2-nistp256`, or `ecdsa+rsa` (ECDSA P-384 and RSA). The default is
+/// `rsa` for `server` and `ecdsa-sha2-nistp384` for `tunnel-host`, like
+/// `RelayTunnelHost`. Prints one `HOSTKEY` line for each key.
+fn host_keys(kind: Option<&String>, default: &str) -> Result<Vec<HostKeyPair>, BoxError> {
+    let keys = match kind.map_or(default, String::as_str) {
+        "rsa" => vec![HostKeyPair::generate_rsa(2048)?],
+        "ecdsa+rsa" => vec![
+            HostKeyPair::generate_ecdsa(HostKeyAlg::EcdsaNistp384)?,
+            HostKeyPair::generate_rsa(2048)?,
+        ],
+        name => vec![HostKeyPair::generate_ecdsa(
+            HostKeyAlg::from_name(name).ok_or("unknown host key type")?,
+        )?],
+    };
+    for key in &keys {
+        println!("HOSTKEY {}", key.public_key().to_base64());
+    }
+    Ok(keys)
 }
 
 /// TUNNELS_SSH_REKEY_BYTES lowers the rekey threshold to exercise rekeying.
@@ -141,13 +166,11 @@ async fn run_client(port: u16, host_key: String, bytes: usize) -> Result<(), Box
     Ok(())
 }
 
-async fn run_server(port: u16) -> Result<(), BoxError> {
-    let key = HostKeyPair::generate_rsa(2048)?;
-    println!("HOSTKEY {}", key.public_key().to_base64());
+async fn run_server(port: u16, keys: Vec<HostKeyPair>) -> Result<(), BoxError> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     println!("READY {}", listener.local_addr()?.port());
     let (stream, _) = listener.accept().await?;
-    let mut config = server::ServerConfig::new(key);
+    let mut config = server::ServerConfig::with_host_keys(keys);
     config.limits.rekey_bytes = rekey_bytes();
     let (session, events) = server::accept(stream, config).await?;
     println!("AUTHENTICATED");
@@ -177,9 +200,11 @@ fn serve_echo(mut events: tunnels_ssh::Events) {
     });
 }
 
-async fn run_tunnel_host(port: u16, echo_port: u32) -> Result<(), BoxError> {
-    let key = HostKeyPair::generate_rsa(2048)?;
-    println!("HOSTKEY {}", key.public_key().to_base64());
+async fn run_tunnel_host(
+    port: u16,
+    echo_port: u32,
+    keys: Vec<HostKeyPair>,
+) -> Result<(), BoxError> {
     let stream = TcpStream::connect(("127.0.0.1", port)).await?;
     let mut config = client::ClientConfig::new(|_| true);
     config.security = Security::None;
@@ -199,11 +224,11 @@ async fn run_tunnel_host(port: u16, echo_port: u32) -> Result<(), BoxError> {
             continue;
         }
         let stream = open.accept().await?;
-        let key = key.clone();
+        let keys = keys.clone();
         tokio::spawn(async move {
             let result = async {
                 let (inner, inner_events) =
-                    server::accept(stream, server::ServerConfig::new(key)).await?;
+                    server::accept(stream, server::ServerConfig::with_host_keys(keys)).await?;
                 println!("INNER_AUTHENTICATED");
                 serve_echo(inner_events);
                 let forwarded = inner.tcpip_forward("127.0.0.1", echo_port).await?;
