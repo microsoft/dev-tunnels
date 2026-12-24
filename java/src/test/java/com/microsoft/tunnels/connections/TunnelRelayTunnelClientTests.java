@@ -30,9 +30,12 @@ import org.apache.sshd.common.SshConstants;
 import org.apache.sshd.common.config.keys.AuthorizedKeyEntry;
 import org.apache.sshd.common.config.keys.PublicKeyEntryResolver;
 import org.apache.sshd.common.keyprovider.KeyPairProvider;
+import org.apache.sshd.common.session.ConnectionService;
 import org.apache.sshd.common.util.buffer.Buffer;
 import org.apache.sshd.common.util.net.SshdSocketAddress;
 import org.apache.sshd.server.SshServer;
+import org.apache.sshd.server.forward.AcceptAllForwardingFilter;
+import org.apache.sshd.server.forward.ForwardedTcpipFactory;
 import org.apache.sshd.server.session.ServerSession;
 import org.junit.After;
 import org.junit.Before;
@@ -149,19 +152,63 @@ public class TunnelRelayTunnelClientTests {
     int localPort;
     try (ServerSocket occupied = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
       int remotePort = occupied.getLocalPort();
-      sendGlobalRequest("tcpip-forward", "0.0.0.0", remotePort);
+      int replyPort = sendGlobalRequest("tcpip-forward", "0.0.0.0", remotePort).getInt();
       waitFor(() -> tunnelClient.getForwardedPorts().size() == 1);
 
       localPort = tunnelClient.getForwardedPorts().get(0).getLocalPort();
+      assertEquals(remotePort, replyPort);
       assertNotEquals(remotePort, localPort);
       assertTrue(canConnect(InetAddress.getLoopbackAddress(), localPort));
 
-      sendGlobalRequest("cancel-tcpip-forward", "0.0.0.0", remotePort);
+      sendGlobalRequest("cancel-tcpip-forward", "0.0.0.0", replyPort);
     }
     waitFor(() -> tunnelClient.getForwardedPorts().isEmpty());
 
     assertTrue(tunnelClient.getForwardedPorts().isEmpty());
     assertFalse(canConnect(InetAddress.getLoopbackAddress(), localPort));
+  }
+
+  @Test
+  public void cancelUsesAllocatedPortForZeroRequest() throws Exception {
+    TunnelRelayTunnelClient client = new TunnelRelayTunnelClient();
+    connect(client, null);
+    int port = sendGlobalRequest("tcpip-forward", loopback, 0).getInt();
+    assertTrue(port > 0);
+    waitFor(() -> client.getForwardedPorts().size() == 1);
+    assertEquals(port, client.getForwardedPorts().get(0).getLocalPort());
+    sendGlobalRequest("cancel-tcpip-forward", loopback, port);
+    waitFor(() -> client.getForwardedPorts().isEmpty());
+    assertFalse(canConnect(InetAddress.getLoopbackAddress(), port));
+  }
+
+  @Test
+  public void remappedListenerForwardsDataToRequestedPort() throws Exception {
+    server.setChannelFactories(Collections.singletonList(ForwardedTcpipFactory.INSTANCE));
+    server.setForwardingFilter(AcceptAllForwardingFilter.INSTANCE);
+    TunnelRelayTunnelClient client = new TunnelRelayTunnelClient();
+    connect(client, null);
+    ServerSession host = (ServerSession) server.getActiveSessions().get(0);
+    var forwarder = host.getService(ConnectionService.class).getForwarder();
+    try (ServerSocket target = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+      target.setSoTimeout((int) timeout.toMillis());
+      var address = new SshdSocketAddress(loopback, target.getLocalPort());
+      forwarder.startRemotePortForwarding(address, address);
+      waitFor(() -> client.getForwardedPorts().size() == 1);
+      int localPort = client.getForwardedPorts().get(0).getLocalPort();
+      assertNotEquals(target.getLocalPort(), localPort);
+      try (Socket socket = new Socket(loopback, localPort);
+          Socket peer = target.accept()) {
+        socket.setSoTimeout((int) timeout.toMillis());
+        peer.setSoTimeout((int) timeout.toMillis());
+        socket.getOutputStream().write(42);
+        assertEquals(42, peer.getInputStream().read());
+        peer.getOutputStream().write(43);
+        assertEquals(43, socket.getInputStream().read());
+      }
+      forwarder.stopRemotePortForwarding(address);
+      waitFor(() -> client.getForwardedPorts().isEmpty());
+      assertFalse(canConnect(InetAddress.getLoopbackAddress(), localPort));
+    }
   }
 
   @Test
@@ -186,16 +233,18 @@ public class TunnelRelayTunnelClientTests {
     return session;
   }
 
-  private void sendGlobalRequest(String request, String address, int port) throws IOException {
+  private Buffer sendGlobalRequest(String request, String address, int port) throws IOException {
     ServerSession serverSession = (ServerSession) server.getActiveSessions().get(0);
     Buffer buffer = serverSession.createBuffer(SshConstants.SSH_MSG_GLOBAL_REQUEST);
     buffer.putString(request);
     buffer.putBoolean(true);
     buffer.putString(address);
     buffer.putInt(port);
-    if (serverSession.request(request, buffer, timeout) == null) {
+    Buffer reply = serverSession.request(request, buffer, timeout);
+    if (reply == null) {
       fail("The " + request + " request failed.");
     }
+    return reply;
   }
 
   private static void waitFor(BooleanSupplier condition) throws InterruptedException {

@@ -117,14 +117,15 @@ class TcpipForwardRequestHandler extends AbstractConnectionServiceRequestHandler
       return Result.ReplyFailure;
     }
 
-    port = bound.getPort();
+    // Only a request for port zero delegates the choice of tunnel port to us.
+    int tunnelPort = requested == 0 ? bound.getPort() : requested;
+    forwardedPorts.addPort(new ForwardedPort(bound.getPort(), tunnelPort));
     if (wantReply) {
       Session session = connectionService.getSession();
       buffer = session.createBuffer(SshConstants.SSH_MSG_REQUEST_SUCCESS, Integer.BYTES);
-      buffer.putInt(port);
+      buffer.putInt(tunnelPort);
       session.writePacket(buffer);
     }
-    forwardedPorts.addPort(new ForwardedPort(port, requested));
     return Result.Replied;
   }
 }

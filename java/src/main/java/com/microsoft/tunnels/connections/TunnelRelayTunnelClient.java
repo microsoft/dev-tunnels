@@ -196,6 +196,7 @@ public class TunnelRelayTunnelClient implements TunnelClient {
 
     String localForwardingHost = localForwardingHostAddress.getHostAddress();
     client.setForwardingFilter(new LocalForwardingFilter(localForwardingHost));
+    client.setForwarderFactory(service -> new TunnelForwarder(service, forwardedPorts));
 
     // Add the handler for tcpip-forward requests. getGlobalRequestHandlers returns
     // an unmodifiable collection so we have to copy it.
