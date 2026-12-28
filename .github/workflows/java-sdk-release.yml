@@ -19,7 +19,7 @@ jobs:
       - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
         with:
           java-version: "11"
-          distribution: "adopt"
+          distribution: "microsoft"
       - name: Set java release version env variable
         run: echo "JAVA_RELEASE_VERSION=$(echo ${{github.ref_name}} | cut -c 7-)" >> $GITHUB_ENV
       - name: Publish package
