@@ -71,7 +71,7 @@ export class TunnelManagementTests {
 
         const requestTunnel = <Tunnel>{
             tunnelId: 'tunnelid',
-            clusterId: 'clusterId',
+            clusterId: 'usw2',
             accessTokens: {
                 'manage': 'manage-token-1',
                 'connect': 'connect-token-1',
@@ -91,7 +91,7 @@ export class TunnelManagementTests {
     @test
     public async listTunnelsInCluster() {
         this.nextResponse = [];
-        const testClusterId = 'test';
+        const testClusterId = 'usw2';
         await this.managementClient.listTunnels(testClusterId);
         assert(this.lastRequest && this.lastRequest.uri);
         assert(this.lastRequest.uri.startsWith('http://' + testClusterId + '.'));
@@ -266,7 +266,7 @@ export class TunnelManagementTests {
     public async preserveAccessTokens() {
         const requestTunnel = <Tunnel>{
             tunnelId: 'tunnelid',
-            clusterId: 'clusterId',
+            clusterId: 'usw2',
             accessTokens: {
                 'manage': 'manage-token-1',
                 'connect': 'connect-token-1',
@@ -274,7 +274,7 @@ export class TunnelManagementTests {
         };
         this.nextResponse = <Tunnel>{
             tunnelId: 'tunnelid',
-            clusterId: 'clusterId',
+            clusterId: 'usw2',
             accessTokens: {
                 'manage': 'manage-token-2',
                 'host': 'host-token-2',
@@ -292,7 +292,7 @@ export class TunnelManagementTests {
     @test
     public async createTunnelRetriesOnGeneratedIdConflict() {
         const requestTunnel = <Tunnel>{
-            clusterId: 'clusterId',
+            clusterId: 'usw2',
         };
 
         let callCount = 0;
@@ -364,11 +364,11 @@ export class TunnelManagementTests {
     public async createTunnelSendsIfNoneMatchHeader() {
         const requestTunnel = <Tunnel>{
             tunnelId: 'tunnelid',
-            clusterId: 'clusterId',
+            clusterId: 'usw2',
         };
         this.nextResponse = <Tunnel>{
             tunnelId: 'tunnelid',
-            clusterId: 'clusterId',
+            clusterId: 'usw2',
         };
         const options = {
             additionalHeaders: {
@@ -393,7 +393,7 @@ export class TunnelManagementTests {
     public async createTunnelPortSendsIfNoneMatchHeader() {
         const requestTunnel = <Tunnel>{
             tunnelId: 'tunnelid',
-            clusterId: 'clusterId',
+            clusterId: 'usw2',
         };
         const requestPort = <TunnelPort>{
             portNumber: 9900,
@@ -673,7 +673,7 @@ export class TunnelManagementTests {
     public async handleFirewallResponse() {
         const requestTunnel = <Tunnel>{
             tunnelId: 'tunnelid',
-            clusterId: 'clusterId',
+            clusterId: 'usw2',
         };
         const firewallError = new AxiosError();
         firewallError.config = {
@@ -1028,5 +1028,53 @@ export class TunnelManagementTests {
             TunnelManagementTests.clusterSourceOf(requests[requests.length - 1]),
             'fallback-empty',
         );
+    }
+
+    @test
+    public async createTunnelReportsFallbackOnInvalidRecommendedCluster() {
+        const selections: TunnelClusterSelectionEventArgs[] = [];
+        const { client, requests } = this.createRecordingClient('Bearer test-token', (config) => {
+            if (TunnelManagementTests.isRecommendationsRequest(config)) {
+                return TunnelManagementTests.okResponse(config, <ClusterRecommendationResponse>{
+                    recommendedClusterId: 'not-a-cluster',
+                });
+            }
+            return TunnelManagementTests.okResponse(config, <Tunnel>{ tunnelId: 'tnnl0001' });
+        });
+        client.onClusterSelected((e) => selections.push(e));
+        const tunnel = <Tunnel>{};
+
+        await client.createTunnel(tunnel);
+
+        assert.strictEqual(selections.length, 1);
+        assert.strictEqual(selections[0].source, TunnelClusterSource.fallbackError);
+        assert.strictEqual(tunnel.clusterId, undefined);
+        assert.strictEqual(
+            TunnelManagementTests.clusterSourceOf(requests[requests.length - 1]),
+            'fallback-error',
+        );
+    }
+
+    @test
+    public async invalidClusterIdRejectedBeforeCredentialsOrRequest() {
+        let callbackCount = 0;
+        const { client, requests } = this.createRecordingClient('Bearer test-token', (config) =>
+            TunnelManagementTests.okResponse(config, { value: [] }),
+        );
+        (<any>client).userTokenCallback = async () => {
+            callbackCount++;
+            return 'Bearer test-token';
+        };
+
+        for (const clusterId of ['not-a-cluster', 'usw2.eun1', 'usw2\n']) {
+            await assert.rejects(client.listTunnels(clusterId), TypeError);
+        }
+
+        assert.strictEqual(callbackCount, 0);
+        assert.strictEqual(requests.length, 0);
+
+        await client.listTunnels('USW2');
+        assert.strictEqual(requests.length, 1);
+        assert(new URL(requests[0].url!).hostname.startsWith('usw2.'));
     }
 }

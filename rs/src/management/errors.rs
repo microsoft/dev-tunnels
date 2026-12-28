@@ -20,6 +20,8 @@ pub enum HttpError {
     ResponseError(ResponseError),
     /// An error was returned from the authorization callback.
     AuthorizationError(String),
+    /// An invalid cluster ID was supplied.
+    InvalidClusterId(String),
 }
 
 impl Error for HttpError {
@@ -37,6 +39,7 @@ impl Display for HttpError {
             HttpError::ConnectionError(e) => write!(f, "connection error: {}", e),
             HttpError::ResponseError(e) => write!(f, "response error: {}", e),
             HttpError::AuthorizationError(e) => write!(f, "authorization error: {}", e),
+            HttpError::InvalidClusterId(id) => write!(f, "invalid tunnel cluster ID: {}", id),
         }
     }
 }

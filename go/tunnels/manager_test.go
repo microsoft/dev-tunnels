@@ -1435,7 +1435,10 @@ func TestCustomDomainDoesNotModifyHostname(t *testing.T) {
 		TunnelID:  "tnnl0001",
 		ClusterID: "usw2",
 	}
-	uri := manager.buildUri(tunnel.ClusterID, fmt.Sprintf("%s/%s", tunnelsApiPath, tunnel.TunnelID), nil, "")
+	uri, err := manager.buildUri(tunnel.ClusterID, fmt.Sprintf("%s/%s", tunnelsApiPath, tunnel.TunnelID), nil, "")
+	if err != nil {
+		t.Fatalf("Failed to build URI: %v", err)
+	}
 	if uri.Hostname() != "cp.app.github.dev" {
 		t.Errorf("Expected hostname cp.app.github.dev, got %s", uri.Hostname())
 	}
@@ -1458,8 +1461,47 @@ func TestStandardServiceUriReplacesClusterId(t *testing.T) {
 		TunnelID:  "tnnl0001",
 		ClusterID: "usw2",
 	}
-	uri := manager.buildUri(tunnel.ClusterID, fmt.Sprintf("%s/%s", tunnelsApiPath, tunnel.TunnelID), nil, "")
+	uri, err := manager.buildUri(tunnel.ClusterID, fmt.Sprintf("%s/%s", tunnelsApiPath, tunnel.TunnelID), nil, "")
+	if err != nil {
+		t.Fatalf("Failed to build URI: %v", err)
+	}
 	if !strings.HasPrefix(uri.Hostname(), "usw2.") {
 		t.Errorf("Expected hostname to start with usw2., got %s", uri.Hostname())
+	}
+}
+
+func TestBuildUriValidatesClusterId(t *testing.T) {
+	const global = "https://global.rel.tunnels.api.visualstudio.com"
+	tests := []struct {
+		serviceUri string
+		clusterID  string
+		wantHost   string // Empty if the cluster ID should be rejected.
+	}{
+		{global, "", "global.rel.tunnels.api.visualstudio.com"},
+		{global, "euw", "euw.rel.tunnels.api.visualstudio.com"},
+		{global, "USW2", "USW2.rel.tunnels.api.visualstudio.com"},
+		{"https://usw21.example.test:8443", "usw2", "usw2.usw21.example.test:8443"},
+		{"https://localhost:9901", "localhost2", "localhost2.localhost:9901"},
+		{global, "localhost", ""},
+		{global, "usw2.eun1", ""},
+		{global, "usw2\n", ""},
+		{global, "not-a-cluster", ""},
+	}
+	for _, tt := range tests {
+		serviceUrl, _ := url.Parse(tt.serviceUri)
+		manager, err := NewManager(userAgentManagerTest, nil, serviceUrl, nil, "2023-09-27-preview")
+		if err != nil {
+			t.Fatal(err)
+		}
+		uri, err := manager.buildUri(tt.clusterID, tunnelsApiPath, nil, "")
+		if tt.wantHost == "" {
+			if err == nil {
+				t.Errorf("cluster ID %q: expected an error, got %s", tt.clusterID, uri)
+			}
+		} else if err != nil {
+			t.Errorf("cluster ID %q: unexpected error: %v", tt.clusterID, err)
+		} else if uri.Host != tt.wantHost {
+			t.Errorf("cluster ID %q: got host %s, want %s", tt.clusterID, uri.Host, tt.wantHost)
+		}
 	}
 }

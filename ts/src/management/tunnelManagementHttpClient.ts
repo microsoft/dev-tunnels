@@ -370,6 +370,11 @@ export class TunnelManagementHttpClient implements TunnelManagementClient {
                     cancellation,
                 );
                 if (response?.recommendedClusterId) {
+                    const baseHost = new URL(this.baseAddress).hostname;
+                    TunnelManagementHttpClient.validateClusterId(
+                        response.recommendedClusterId,
+                        baseHost,
+                    );
                     tunnel.clusterId = response.recommendedClusterId;
                     clusterSource = authRejected
                         ? TunnelClusterSource.recommendedAfterAuthRejected
@@ -1149,6 +1154,7 @@ export class TunnelManagementHttpClient implements TunnelManagementClient {
         let baseAddress = this.baseAddress;
         if (clusterId && !this.isCustomDomain) {
             const url = new URL(baseAddress);
+            TunnelManagementHttpClient.validateClusterId(clusterId, url.hostname);
             const portNumber = parseInt(url.port, 10);
 
             url.hostname = TunnelManagementHttpClient.replaceTunnelServiceHostnameClusterId(
@@ -1178,6 +1184,22 @@ export class TunnelManagementHttpClient implements TunnelManagementClient {
         }
 
         return baseAddress;
+    }
+
+    private static validateClusterId(clusterId: string, baseHostname: string): void {
+        const normalized = clusterId.toLowerCase();
+        if (TunnelConstraints.clusterIdRegex.test(normalized)) {
+            return;
+        }
+
+        const isLocalDev =
+            baseHostname === 'localhost' ||
+            baseHostname === 'tunnels.local.api.visualstudio.com';
+        if (isLocalDev && /^localhost[1-9]?$/.test(normalized)) {
+            return;
+        }
+
+        throw new TypeError(`Invalid tunnel cluster ID: ${clusterId}`);
     }
 
     private static replaceTunnelServiceHostnameClusterId(

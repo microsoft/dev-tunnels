@@ -86,7 +86,7 @@ export class TunnelEventsTests {
         // Test that no request is made when events reporting is disabled
         const testTunnel: Tunnel = {
             tunnelId: 'test-tunnel-id',
-            clusterId: 'test-cluster-id',
+            clusterId: 'usw2',
         };
 
         const testEvent: TunnelEvent = {
@@ -115,7 +115,7 @@ export class TunnelEventsTests {
         // Test that events are queued and uploaded when events reporting is enabled
         const testTunnel: Tunnel = {
             tunnelId: 'test-tunnel-id',
-            clusterId: 'test-cluster-id',
+            clusterId: 'usw2',
         };
 
         const testEvent: TunnelEvent = {
@@ -160,7 +160,7 @@ export class TunnelEventsTests {
         // Test that multiple events for the same tunnel are batched together
         const testTunnel: Tunnel = {
             tunnelId: 'test-tunnel-id',
-            clusterId: 'test-cluster-id',
+            clusterId: 'usw2',
         };
 
         const testEvent1: TunnelEvent = {
@@ -209,7 +209,7 @@ export class TunnelEventsTests {
         // Test that errors during event upload are ignored and don't throw
         const testTunnel: Tunnel = {
             tunnelId: 'test-tunnel-id',
-            clusterId: 'test-cluster-id',
+            clusterId: 'usw2',
         };
 
         const testEvent: TunnelEvent = {
@@ -248,7 +248,7 @@ export class TunnelEventsTests {
         // Test parameter validation
         const testTunnel: Tunnel = {
             tunnelId: 'test-tunnel-id',
-            clusterId: 'test-cluster-id',
+            clusterId: 'usw2',
         };
 
         const testEvent: TunnelEvent = {
@@ -273,7 +273,7 @@ export class TunnelEventsTests {
         // Test that events reported before disposal are still sent even if client is disposed immediately
         const testTunnel: Tunnel = {
             tunnelId: 'test-tunnel-id',
-            clusterId: 'test-cluster-id',
+            clusterId: 'usw2',
         };
 
         const testEvent: TunnelEvent = {

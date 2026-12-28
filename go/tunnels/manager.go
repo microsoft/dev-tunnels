@@ -228,7 +228,10 @@ func (m *Manager) ListTunnels(
 	if domain != "" {
 		queryParams.Add("domain", domain)
 	}
-	url := m.buildUri(clusterID, tunnelsApiPath, options, queryParams.Encode())
+	url, err := m.buildUri(clusterID, tunnelsApiPath, options, queryParams.Encode())
+	if err != nil {
+		return nil, fmt.Errorf("error creating list tunnel url: %w", err)
+	}
 	response, err := m.sendTunnelRequest(ctx, nil, options, http.MethodGet, url, nil, nil, readAccessTokenScopes, false)
 	if err != nil {
 		return nil, fmt.Errorf("error sending list tunnel request: %w", err)
@@ -300,6 +303,11 @@ func (m *Manager) CreateTunnel(ctx context.Context, tunnel *Tunnel, options *Tun
 				clusterSource = ClusterSourceFallbackError
 			}
 		case recommendations != nil && recommendations.RecommendedClusterID != "":
+			if err := validateClusterIdForHost(recommendations.RecommendedClusterID, m.uri.Hostname()); err != nil {
+				recErr = err
+				clusterSource = ClusterSourceFallbackError
+				break
+			}
 			tunnel.ClusterID = recommendations.RecommendedClusterID
 			if authRejected {
 				clusterSource = ClusterSourceRecommendedAfterAuthRejected
@@ -752,7 +760,10 @@ func (m *Manager) DeleteTunnelPort(
 // Lists user limits.
 // Returns error if the list fails.
 func (m *Manager) ListUserLimits(ctx context.Context) (limits []*NamedRateStatus, err error) {
-	url := m.buildUri("", userLimitsApiPath, nil, "")
+	url, err := m.buildUri("", userLimitsApiPath, nil, "")
+	if err != nil {
+		return nil, fmt.Errorf("error creating user limits url: %w", err)
+	}
 	token := m.tokenProvider()
 	response, err := m.sendRequest(ctx, http.MethodGet, url, nil, nil, token, false)
 
@@ -769,7 +780,10 @@ func (m *Manager) ListUserLimits(ctx context.Context) (limits []*NamedRateStatus
 }
 
 func (m *Manager) ListClusters(ctx context.Context) (clusters []*ClusterDetails, err error) {
-	url := m.buildUri("", clustersApiPath, nil, "")
+	url, err := m.buildUri("", clustersApiPath, nil, "")
+	if err != nil {
+		return nil, fmt.Errorf("error creating clusters url: %w", err)
+	}
 	response, err := m.sendRequest(ctx, http.MethodGet, url, nil, nil, "", false)
 
 	if err != nil {
@@ -813,7 +827,10 @@ func (m *Manager) getClusterRecommendations(
 	}
 
 	path := clustersApiPath + recommendationsApiSubPath
-	url := m.buildUri("", path, nil, queryValues.Encode())
+	url, err := m.buildUri("", path, nil, queryValues.Encode())
+	if err != nil {
+		return nil, false, fmt.Errorf("error creating cluster recommendations url: %w", err)
+	}
 
 	token := m.tokenProvider()
 	response, err := m.sendRequest(ctx, http.MethodGet, url, nil, nil, token, false)
@@ -851,7 +868,10 @@ func (m *Manager) CheckNameAvailability(
 ) (res bool, err error) {
 	name = url.QueryEscape(name)
 	path := fmt.Sprintf("%s/%s/%s", tunnelsApiPath, name, checkNameAvailabilityPath)
-	url := m.buildUri("", path, nil, "")
+	url, err := m.buildUri("", path, nil, "")
+	if err != nil {
+		return false, fmt.Errorf("error creating check name availability url: %w", err)
+	}
 	response, err := m.sendRequest(ctx, http.MethodGet, url, nil, nil, "", false)
 	if err != nil {
 		return false, fmt.Errorf("error sending list tunnel request: %w", err)
@@ -1044,16 +1064,34 @@ func (m *Manager) getAccessToken(tunnel *Tunnel, tunnelRequestOptions *TunnelReq
 	return token
 }
 
-func (m *Manager) buildUri(clusterId string, path string, options *TunnelRequestOptions, query string) *url.URL {
+func validateClusterIdForHost(clusterId string, baseHostname string) error {
+	normalized := strings.ToLower(clusterId)
+	if TunnelConstraintsClusterIDRegex.MatchString(normalized) {
+		return nil
+	}
+	if baseHostname == "localhost" || baseHostname == "tunnels.local.api.visualstudio.com" {
+		if normalized == "localhost" || (len(normalized) == len("localhost")+1 &&
+			strings.HasPrefix(normalized, "localhost") &&
+			normalized[len(normalized)-1] >= '1' && normalized[len(normalized)-1] <= '9') {
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid tunnel cluster ID: %q", clusterId)
+}
+
+func (m *Manager) buildUri(clusterId string, path string, options *TunnelRequestOptions, query string) (*url.URL, error) {
 	// Copy the URL by value so that mutations below (Host, Path, RawQuery) do
 	// not corrupt the shared manager URI (m.uri is a pointer).
 	baseAddressValue := *m.uri
 	baseAddress := &baseAddressValue
 	if clusterId != "" && !m.isCustomDomain {
+		if err := validateClusterIdForHost(clusterId, baseAddress.Hostname()); err != nil {
+			return nil, err
+		}
 		// tunnels.local.api.visualstudio.com resolves to localhost (for local development).
 		if baseAddress.Host != "localhost" &&
 			baseAddress.Host != "tunnels.local.api.visualstudio.com" &&
-			!strings.HasPrefix(baseAddress.Host, clusterId) {
+			!strings.HasPrefix(baseAddress.Host, clusterId+".") {
 			// A specific cluster ID was specified (while not running on localhost).
 			// Prepend the cluster ID to the hostname, and optionally strip a global prefix.
 			baseAddress.Host = fmt.Sprintf("%s.%s", clusterId, baseAddress.Host)
@@ -1078,7 +1116,7 @@ func (m *Manager) buildUri(clusterId string, path string, options *TunnelRequest
 	}
 	baseAddress.Path = path
 	baseAddress.RawQuery = query
-	return baseAddress
+	return baseAddress, nil
 }
 
 func (m *Manager) buildTunnelSpecificUri(tunnel *Tunnel, path string, options *TunnelRequestOptions, query string, isCreate bool) (*url.URL, error) {
@@ -1097,7 +1135,7 @@ func (m *Manager) buildTunnelSpecificUri(tunnel *Tunnel, path string, options *T
 	default:
 		return nil, fmt.Errorf("tunnel must have either a name or cluster id and tunnel id")
 	}
-	return m.buildUri(tunnel.ClusterID, tunnelPath+path, options, query), nil
+	return m.buildUri(tunnel.ClusterID, tunnelPath+path, options, query)
 }
 
 // The omitempty JSON tags on string fields make it impossible to intentionally supply

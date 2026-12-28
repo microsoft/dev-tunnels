@@ -57,7 +57,7 @@ async function startTunnelRelayHost() {
     };
 
     const tunnel: Tunnel = {
-        clusterId: 'westus2',
+        clusterId: 'usw2',
         ports: [{ portNumber: 8000, protocol: 'auto' }],
         accessControl: {
             entries: [tunnelAccessControlEntry],
