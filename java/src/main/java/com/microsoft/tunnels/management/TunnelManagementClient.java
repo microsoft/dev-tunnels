@@ -12,6 +12,7 @@ import com.microsoft.tunnels.contracts.Tunnel;
 import com.microsoft.tunnels.contracts.TunnelAccessControlEntry;
 import com.microsoft.tunnels.contracts.TunnelAccessScopes;
 import com.microsoft.tunnels.contracts.TunnelConnectionMode;
+import com.microsoft.tunnels.contracts.TunnelConstraints;
 import com.microsoft.tunnels.contracts.TunnelContracts;
 import com.microsoft.tunnels.contracts.TunnelEndpoint;
 import com.microsoft.tunnels.contracts.TunnelPort;
@@ -30,6 +31,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -322,6 +324,24 @@ public class TunnelManagementClient implements ITunnelManagementClient {
     return gson.fromJson(response.body(), typeOfT);
   }
 
+  private static boolean isValidClusterId(String clusterId, String baseHostname) {
+    String normalized = clusterId.toLowerCase(Locale.ROOT);
+    if (TunnelConstraints.clusterIdRegex.matcher(normalized).matches()) {
+      return true;
+    }
+    if ("localhost".equalsIgnoreCase(baseHostname)
+        || "tunnels.local.api.visualstudio.com".equalsIgnoreCase(baseHostname)) {
+      return normalized.matches("^localhost[1-9]?$");
+    }
+    return false;
+  }
+
+  private static void validateClusterId(String clusterId, String baseHostname) {
+    if (!isValidClusterId(clusterId, baseHostname)) {
+      throw new IllegalArgumentException("Invalid tunnel cluster ID: " + clusterId);
+    }
+  }
+
   private URI buildUri(Tunnel tunnel, TunnelRequestOptions options, boolean isTunnelCreate) {
     return buildUri(tunnel, options, null, null, isTunnelCreate);
   }
@@ -369,6 +389,7 @@ public class TunnelManagementClient implements ITunnelManagementClient {
 
 		// tunnels.local.api.visualstudio.com resolves to localhost (for local development).
     if (StringUtils.isNotBlank(clusterId) && !this.isCustomDomain) {
+      validateClusterId(clusterId, baseAddress.getHost());
       if (!baseAddress.getHost().equals("localhost")
           && !baseAddress.getHost().equals("tunnels.local.api.visualstudio.com")
           && !baseAddress.getHost().startsWith(clusterId + ".")) {
@@ -579,6 +600,15 @@ public class TunnelManagementClient implements ITunnelManagementClient {
 
           if (result.response != null
               && StringUtils.isNotBlank(result.response.recommendedClusterId)) {
+            String baseHost;
+            try {
+              baseHost = new URI(this.baseAddress).getHost();
+            } catch (URISyntaxException e) {
+              return TunnelClusterSource.FALLBACK_ERROR;
+            }
+            if (!isValidClusterId(result.response.recommendedClusterId, baseHost)) {
+              return TunnelClusterSource.FALLBACK_ERROR;
+            }
             tunnel.clusterId = result.response.recommendedClusterId;
             return result.authRejected
                 ? TunnelClusterSource.RECOMMENDED_AFTER_AUTH_REJECTED

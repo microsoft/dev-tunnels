@@ -6,6 +6,7 @@ package com.microsoft.tunnels;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -320,6 +321,40 @@ public class TunnelClusterRecommendationsTests {
     assertEquals(1, recommendationRequests().size());
     assertNull(tunnel.clusterId);
     assertEquals("fallback-empty", createRequests().get(0).headers.get(CLUSTER_SOURCE_HEADER));
+  }
+
+  @Test
+  public void invalidRecommendedCluster_FallsBackToError() {
+    this.handler = request -> request.path.startsWith(RECOMMENDATIONS_PATH)
+        ? recommendationResponse("not-a-cluster")
+        : createResponse("tunnel007");
+
+    var client = createClient(tokenCallback("usertoken"));
+    var tunnel = new Tunnel();
+    tunnel.tunnelId = "tunnel007";
+
+    createTunnel(client, tunnel, null);
+
+    assertNull(tunnel.clusterId);
+    assertEquals("fallback-error", createRequests().get(0).headers.get(CLUSTER_SOURCE_HEADER));
+  }
+
+  @Test
+  public void invalidClusterId_RejectedBeforeCredentialsOrRequest() {
+    this.handler = request -> new TestResponse(200, "[]");
+    var callbackCount = new AtomicInteger();
+    var client = createClient(() -> {
+      callbackCount.incrementAndGet();
+      return CompletableFuture.completedFuture("Bearer usertoken");
+    });
+
+    for (var clusterId : new String[] { "not-a-cluster", "usw2.eun1", "usw2\n", "localhost0" }) {
+      assertThrows(
+          IllegalArgumentException.class, () -> client.listTunnelsAsync(clusterId, null, null));
+    }
+
+    assertEquals(0, callbackCount.get());
+    assertTrue(this.requests.isEmpty());
   }
 
   @Test

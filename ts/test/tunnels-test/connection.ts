@@ -63,7 +63,7 @@ async function startTunnelRelayConnection() {
         'http://localhost:9900/');
     const tunnel: Tunnel = {
         tunnelId: '3xfp2wn8',
-        clusterId: 'westus2'
+        clusterId: 'usw2'
     };
     let tunnelRequestOptions: TunnelRequestOptions = {
         tokenScopes: ['connect'],

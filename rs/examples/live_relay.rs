@@ -233,6 +233,7 @@ fn http_error(error: HttpError) -> String {
         HttpError::AuthorizationError(_) => {
             "HTTP authorization error (details suppressed)".to_owned()
         }
+        HttpError::InvalidClusterId(_) => "invalid cluster ID (details suppressed)".to_owned(),
     }
 }
 

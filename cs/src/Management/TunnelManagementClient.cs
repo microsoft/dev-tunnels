@@ -578,13 +578,23 @@ namespace Microsoft.DevTunnels.Management
             CancellationToken cancellation)
             where TRequest : class
         {
+            // A tunnel plan token may carry a cluster ID that routes an otherwise global request.
+            // That ID is only known once the credential has been obtained, so it is validated here,
+            // before the credential is attached to a request message.
             if (authHeader?.Scheme == TunnelAuthenticationSchemes.TunnelPlan)
             {
                 var token = TunnelPlanTokenProperties.TryParse(authHeader.Parameter ?? string.Empty);
-                if (!string.IsNullOrEmpty(token?.ClusterId))
+                if (!string.IsNullOrEmpty(token?.ClusterId) &&
+                    uri.HostNameType == UriHostNameType.Dns &&
+                    !this.isCustomDomain &&
+                    uri.Host.StartsWith("global.", StringComparison.OrdinalIgnoreCase))
                 {
-                    var uriStr = uri.ToString().Replace("global.", $"{token.ClusterId}.");
-                    uri = new Uri(uriStr);
+                    ValidateClusterId(token!.ClusterId!, this.httpClient.BaseAddress!.Host);
+                    var builder = new UriBuilder(uri)
+                    {
+                        Host = ReplaceTunnelServiceHostnameClusterId(uri.Host, token.ClusterId),
+                    };
+                    uri = builder.Uri;
                 }
             }
 
@@ -893,6 +903,11 @@ namespace Microsoft.DevTunnels.Management
 
             if (baseAddress.HostNameType == UriHostNameType.Dns && !this.isCustomDomain)
             {
+                if (!string.IsNullOrEmpty(clusterId))
+                {
+                    ValidateClusterId(clusterId!, baseAddress.Host);
+                }
+
                 builder.Host = ReplaceTunnelServiceHostnameClusterId(builder.Host, clusterId);
             }
 
@@ -922,6 +937,37 @@ namespace Microsoft.DevTunnels.Management
             builder.Path = path;
             builder.Query = query;
             return builder.Uri;
+        }
+
+        private static bool IsLocalDevHostname(string hostname) =>
+            string.Equals(hostname, "localhost", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(hostname, "tunnels.local.api.visualstudio.com", StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsValidClusterIdForHost(string clusterId, string baseHostname)
+        {
+            var normalized = clusterId.ToLowerInvariant();
+            if (TunnelConstraints.IsValidClusterId(normalized))
+            {
+                return true;
+            }
+
+            if (IsLocalDevHostname(baseHostname))
+            {
+                return normalized == "localhost" ||
+                    (normalized.Length == "localhost".Length + 1 &&
+                     normalized.StartsWith("localhost", StringComparison.Ordinal) &&
+                     normalized[^1] >= '1' && normalized[^1] <= '9');
+            }
+
+            return false;
+        }
+
+        private static void ValidateClusterId(string clusterId, string baseHostname)
+        {
+            if (!IsValidClusterIdForHost(clusterId, baseHostname))
+            {
+                throw new ArgumentException($"Invalid tunnel cluster ID: '{clusterId}'.", nameof(clusterId));
+            }
         }
 
         private static string ReplaceTunnelServiceHostnameClusterId(string hostname, string? clusterId)
@@ -1125,6 +1171,9 @@ namespace Microsoft.DevTunnels.Management
                             cancellation);
                     if (!string.IsNullOrEmpty(recommendations?.RecommendedClusterId))
                     {
+                        ValidateClusterId(
+                            recommendations!.RecommendedClusterId!,
+                            this.httpClient.BaseAddress!.Host);
                         tunnel.ClusterId = recommendations!.RecommendedClusterId;
                         clusterSource = authRejected
                             ? TunnelClusterSource.RecommendedAfterAuthRejected

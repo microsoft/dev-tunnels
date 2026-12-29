@@ -1063,6 +1063,23 @@ public class TunnelManagementClientTests
     }
 
     [Fact]
+    public async Task CreateTunnelAsync_ReportsFallbackWhenRecommendedClusterIsInvalid()
+    {
+        var (client, events, headers) = CreateClientCapturingClusterSource(
+            (message, ct) => Task.FromResult(RecommendationResponse(message, "not-a-cluster")),
+            userToken: null);
+        var tunnel = new Tunnel { TunnelId = TunnelId };
+
+        await client.CreateTunnelAsync(tunnel, options: null, this.timeout);
+
+        var selection = Assert.Single(events);
+        Assert.Equal(TunnelClusterSource.FallbackError, selection.Source);
+        Assert.IsType<ArgumentException>(selection.Exception);
+        Assert.Null(tunnel.ClusterId);
+        Assert.Equal("fallback-error", Assert.Single(headers));
+    }
+
+    [Fact]
     public async Task CreateTunnelAsync_ReportsFallbackWhenRecommendationReturnsNoCluster()
     {
         var (client, events, headers) = CreateClientCapturingClusterSource(
@@ -1159,6 +1176,152 @@ public class TunnelManagementClientTests
         var events = new List<TunnelClusterSelectionEventArgs>();
         client.ClusterSelected += (_, e) => events.Add(e);
         return (client, events, headers);
+    }
+
+    [Theory]
+    [InlineData("usw2", "usw2.rel.tunnels.api.visualstudio.com")]
+    [InlineData("euw", "euw.rel.tunnels.api.visualstudio.com")]
+    [InlineData("USW2", "usw2.rel.tunnels.api.visualstudio.com")]
+    [InlineData(null, "global.rel.tunnels.api.visualstudio.com")]
+    [InlineData("", "global.rel.tunnels.api.visualstudio.com")]
+    public async Task ValidClusterIdRoutesToRegionalHost(string clusterId, string expectedHost)
+    {
+        var serviceUri = new Uri("https://global.rel.tunnels.api.visualstudio.com/");
+        var requests = new List<Uri>();
+        using var handler = new MockHttpMessageHandler((message, ct) =>
+        {
+            requests.Add(message.RequestUri);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new TunnelListByRegionResponse()),
+            });
+        });
+        var client = new TunnelManagementClient(this.userAgent, null, serviceUri, handler);
+
+        await client.ListTunnelsAsync(clusterId, null, null, null, this.timeout);
+
+        var requestUri = Assert.Single(requests);
+        Assert.Equal(Uri.UriSchemeHttps, requestUri.Scheme);
+        Assert.Equal(expectedHost, requestUri.Host);
+        Assert.Equal(443, requestUri.Port);
+    }
+
+    [Fact]
+    public async Task ValidClusterIdPreservesCustomServiceOrigin()
+    {
+        var serviceUri = new Uri("https://tunnels.contoso.test:8443/");
+        var requests = new List<Uri>();
+        using var handler = new MockHttpMessageHandler((message, ct) =>
+        {
+            requests.Add(message.RequestUri);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new TunnelListByRegionResponse()),
+            });
+        });
+        var client = new TunnelManagementClient(this.userAgent, null, serviceUri, handler);
+
+        await client.ListTunnelsAsync(ClusterId, null, null, null, this.timeout);
+
+        var requestUri = Assert.Single(requests);
+        Assert.Equal(Uri.UriSchemeHttps, requestUri.Scheme);
+        Assert.Equal($"{ClusterId}.tunnels.contoso.test", requestUri.Host);
+        Assert.Equal(8443, requestUri.Port);
+    }
+
+    [Theory]
+    [InlineData("localhost")]
+    [InlineData("us")]
+    [InlineData("usw2 ")]
+    [InlineData("usw2\n")]
+    [InlineData("usw2.eun1")]
+    [InlineData("not-a-cluster")]
+    public async Task InvalidClusterIdRejectedBeforeCredentialsOrDispatch(string clusterId)
+    {
+        var serviceUri = new Uri("https://global.rel.tunnels.api.visualstudio.com/");
+        var callbackCount = 0;
+        var requestCount = 0;
+        using var handler = new MockHttpMessageHandler((message, ct) =>
+        {
+            requestCount++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        });
+        var client = new TunnelManagementClient(
+            this.userAgent,
+            () =>
+            {
+                callbackCount++;
+                return Task.FromResult<AuthenticationHeaderValue>(new("Bearer", "test-token"));
+            },
+            serviceUri,
+            handler);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.ListTunnelsAsync(clusterId, null, null, null, this.timeout));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            client.GetTunnelAsync(
+                new Tunnel { TunnelId = TunnelId, ClusterId = clusterId }, null, this.timeout));
+
+        Assert.Equal(0, callbackCount);
+        Assert.Equal(0, requestCount);
+    }
+
+    [Theory]
+    [InlineData(null, "usw2", "usw2")]
+    [InlineData(null, "USW2", "usw2")]
+    [InlineData("euw", "usw2", "euw")] // An explicit cluster takes precedence over the token.
+    [InlineData(null, "usw2.eun1", null)]
+    public async Task TunnelPlanTokenClusterIdValidatedBeforeCredentialAttachedOrDispatch(
+        string requestClusterId, string tokenClusterId, string expectedCluster)
+    {
+        var serviceUri = new Uri("https://global.rel.tunnels.api.visualstudio.com/");
+        var tokenBody = Convert.ToBase64String(
+            JsonSerializer.SerializeToUtf8Bytes(new { clusterId = tokenClusterId }))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var authorization = new AuthenticationHeaderValue(
+            TunnelAuthenticationSchemes.TunnelPlan, $"e30.{tokenBody}.sig");
+        var callbackCount = 0;
+        var requests = new List<HttpRequestMessage>();
+        using var handler = new MockHttpMessageHandler((message, ct) =>
+        {
+            requests.Add(message);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new TunnelListByRegionResponse()),
+            });
+        });
+        var client = new TunnelManagementClient(
+            this.userAgent,
+            () =>
+            {
+                callbackCount++;
+                return Task.FromResult(authorization);
+            },
+            serviceUri,
+            handler);
+
+        if (expectedCluster != null)
+        {
+            await client.ListTunnelsAsync(requestClusterId, null, null, null, this.timeout);
+            var request = Assert.Single(requests);
+            var requestUri = request.RequestUri;
+            Assert.Equal(Uri.UriSchemeHttps, requestUri.Scheme);
+            Assert.Equal($"{expectedCluster}.rel.tunnels.api.visualstudio.com", requestUri.Host);
+            Assert.Equal(443, requestUri.Port);
+            Assert.Equal(requestClusterId == null, requestUri.Query.Contains("global=true"));
+            Assert.Same(authorization, request.Headers.Authorization);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                client.ListTunnelsAsync(requestClusterId, null, null, null, this.timeout));
+
+            // The cluster ID is carried inside the credential, so the callback must run once to
+            // obtain it; the credential is then rejected before being attached or sent.
+            Assert.Empty(requests);
+        }
+
+        Assert.Equal(1, callbackCount);
     }
 
     private sealed class ConnectTestClient(

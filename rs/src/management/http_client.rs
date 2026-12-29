@@ -84,7 +84,7 @@ impl TunnelManagementClient {
         &self,
         options: &TunnelRequestOptions,
     ) -> HttpResult<Vec<Tunnel>> {
-        let mut url = self.build_uri(None, TUNNELS_API_PATH);
+        let mut url = self.build_uri(None, TUNNELS_API_PATH)?;
         url.query_pairs_mut().append_pair("global", "true");
 
         let request = self.make_tunnel_request(Method::GET, url, options).await?;
@@ -99,7 +99,7 @@ impl TunnelManagementClient {
         cluster_id: &str,
         options: &TunnelRequestOptions,
     ) -> HttpResult<Vec<Tunnel>> {
-        let url = self.build_uri(Some(cluster_id), TUNNELS_API_PATH);
+        let url = self.build_uri(Some(cluster_id), TUNNELS_API_PATH)?;
         let request = self.make_tunnel_request(Method::GET, url, options).await?;
         let response: TunnelListByRegionResponse =
             self.execute_json("list_cluster_tunnels", request).await?;
@@ -112,7 +112,7 @@ impl TunnelManagementClient {
         locator: &TunnelLocator,
         options: &TunnelRequestOptions,
     ) -> HttpResult<Tunnel> {
-        let url = self.build_tunnel_uri(locator, None);
+        let url = self.build_tunnel_uri(locator, None)?;
         let request = self.make_tunnel_request(Method::GET, url, options).await?;
         self.execute_json("get_tunnel", request).await
     }
@@ -138,11 +138,19 @@ impl TunnelManagementClient {
                         .recommended_cluster_id
                         .filter(|cluster_id| !cluster_id.is_empty())
                     {
-                        tunnel.cluster_id = Some(cluster_id);
-                        if recommendations.auth_rejected {
-                            TunnelClusterSource::RecommendedAfterAuthRejected
+                        let base_host = Url::parse(&self.environment.service_uri)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        if is_valid_cluster_id_for_host(&cluster_id, &base_host) {
+                            tunnel.cluster_id = Some(cluster_id);
+                            if recommendations.auth_rejected {
+                                TunnelClusterSource::RecommendedAfterAuthRejected
+                            } else {
+                                TunnelClusterSource::Recommended
+                            }
                         } else {
-                            TunnelClusterSource::Recommended
+                            TunnelClusterSource::FallbackError
                         }
                     } else {
                         TunnelClusterSource::FallbackEmpty
@@ -160,7 +168,7 @@ impl TunnelManagementClient {
             .take()
             .unwrap_or_else(TunnelManagementClient::generate_tunnel_id);
 
-        let mut url = self.build_uri(tunnel.cluster_id.as_deref(), TUNNELS_API_PATH);
+        let mut url = self.build_uri(tunnel.cluster_id.as_deref(), TUNNELS_API_PATH)?;
         let new_path = url.path().to_owned() + "/" + &tunnel_id;
         url.set_path(&new_path);
         tunnel.tunnel_id = Some(tunnel_id);
@@ -190,7 +198,7 @@ impl TunnelManagementClient {
             "{}/{}{}",
             TUNNELS_API_PATH, name, CHECK_TUNNEL_NAME_SUB_PATH
         );
-        let url = self.build_uri(None, &path);
+        let url = self.build_uri(None, &path)?;
 
         let request = self
             .make_tunnel_request(Method::GET, url, NO_REQUEST_OPTIONS)
@@ -204,7 +212,7 @@ impl TunnelManagementClient {
         tunnel: &Tunnel,
         options: &TunnelRequestOptions,
     ) -> HttpResult<Tunnel> {
-        let url = self.build_tunnel_uri(&tunnel.try_into().unwrap(), None);
+        let url = self.build_tunnel_uri(&tunnel.try_into().unwrap(), None)?;
         let mut request = self.make_tunnel_request(Method::PUT, url, options).await?;
         json_body(&mut request, tunnel);
         self.execute_json("update_tunnel", request).await
@@ -216,7 +224,7 @@ impl TunnelManagementClient {
         locator: &TunnelLocator,
         options: &TunnelRequestOptions,
     ) -> HttpResult<bool> {
-        let url = self.build_tunnel_uri(locator, None);
+        let url = self.build_tunnel_uri(locator, None)?;
         let request = self
             .make_tunnel_request(Method::DELETE, url, options)
             .await?;
@@ -237,7 +245,7 @@ impl TunnelManagementClient {
                 ENDPOINTS_API_SUB_PATH,
                 endpoint.id.as_deref().unwrap()
             )),
-        );
+        )?;
         url.query_pairs_mut()
             .append_pair("connectionMode", &endpoint.connection_mode.to_string());
         let mut request = self.make_tunnel_request(Method::PUT, url, options).await?;
@@ -259,7 +267,7 @@ impl TunnelManagementClient {
                 ENDPOINTS_API_SUB_PATH,
                 endpoint.id.as_deref().unwrap()
             )),
-        );
+        )?;
         url.query_pairs_mut()
             .append_pair("connectionMode", &endpoint.connection_mode.to_string());
         let mut request = self.make_tunnel_request(Method::PUT, url, options).await?;
@@ -277,7 +285,7 @@ impl TunnelManagementClient {
     ) -> HttpResult<bool> {
         let path = format!("{}/{}", ENDPOINTS_API_SUB_PATH, id);
 
-        let url = self.build_tunnel_uri(locator, Some(&path));
+        let url = self.build_tunnel_uri(locator, Some(&path))?;
         let request = self
             .make_tunnel_request(Method::DELETE, url, options)
             .await?;
@@ -291,7 +299,7 @@ impl TunnelManagementClient {
         locator: &TunnelLocator,
         options: &TunnelRequestOptions,
     ) -> HttpResult<Vec<TunnelPort>> {
-        let url = self.build_tunnel_uri(locator, Some(PORTS_API_SUB_PATH));
+        let url = self.build_tunnel_uri(locator, Some(PORTS_API_SUB_PATH))?;
         let request = self.make_tunnel_request(Method::GET, url, options).await?;
         self.execute_json("list_tunnel_ports", request)
             .await
@@ -308,7 +316,7 @@ impl TunnelManagementClient {
         let url = self.build_tunnel_uri(
             locator,
             Some(&format!("{}/{}", PORTS_API_SUB_PATH, port_number)),
-        );
+        )?;
         let request = self.make_tunnel_request(Method::GET, url, options).await?;
         self.execute_json("get_tunnel_port", request).await
     }
@@ -323,7 +331,7 @@ impl TunnelManagementClient {
         let url = self.build_tunnel_uri(
             locator,
             Some(&format!("{}/{}", PORTS_API_SUB_PATH, port.port_number)),
-        );
+        )?;
         let mut request = self.make_tunnel_request(Method::PUT, url, options).await?;
         json_body(&mut request, port);
         self.execute_json("create_tunnel_port", request).await
@@ -339,7 +347,7 @@ impl TunnelManagementClient {
         let url = self.build_tunnel_uri(
             locator,
             Some(&format!("{}/{}", PORTS_API_SUB_PATH, port.port_number)),
-        );
+        )?;
         let mut request = self.make_tunnel_request(Method::PUT, url, options).await?;
         json_body(&mut request, port);
         self.execute_json("create_tunnel_port", request).await
@@ -355,7 +363,7 @@ impl TunnelManagementClient {
         let url = self.build_tunnel_uri(
             locator,
             Some(&format!("{}/{}", PORTS_API_SUB_PATH, port_number)),
-        );
+        )?;
         let request = self
             .make_tunnel_request(Method::DELETE, url, options)
             .await?;
@@ -368,7 +376,7 @@ impl TunnelManagementClient {
         &self,
         options: &TunnelRequestOptions,
     ) -> HttpResult<Vec<NamedRateStatus>> {
-        let url = self.build_uri(None, USER_LIMITS_API_PATH);
+        let url = self.build_uri(None, USER_LIMITS_API_PATH)?;
 
         let request = self.make_tunnel_request(Method::GET, url, options).await?;
         self.execute_json("list_user_limits", request).await
@@ -514,7 +522,7 @@ impl TunnelManagementClient {
         required_geo: Option<&str>,
         authorization: &Authorization,
     ) -> HttpResult<ClusterRecommendationResponse> {
-        let url = self.build_cluster_recommendations_uri(preferred_cluster_id, required_geo);
+        let url = self.build_cluster_recommendations_uri(preferred_cluster_id, required_geo)?;
         let request = self.make_tunnel_request_with_authorization(
             Method::GET,
             url,
@@ -529,11 +537,11 @@ impl TunnelManagementClient {
         &self,
         preferred_cluster_id: Option<&str>,
         required_geo: Option<&str>,
-    ) -> Url {
+    ) -> HttpResult<Url> {
         let mut url = self.build_uri(
             None,
             &format!("{}{}", CLUSTERS_API_PATH, RECOMMENDATIONS_API_SUB_PATH),
-        );
+        )?;
         {
             let mut query = url.query_pairs_mut();
             if let Some(preferred_cluster_id) =
@@ -545,11 +553,11 @@ impl TunnelManagementClient {
                 query.append_pair("requiredGeo", required_geo);
             }
         }
-        url
+        Ok(url)
     }
 
     /// Builds a URI that does an operation on a tunnel.
-    fn build_tunnel_uri(&self, locator: &TunnelLocator, path: Option<&str>) -> Url {
+    fn build_tunnel_uri(&self, locator: &TunnelLocator, path: Option<&str>) -> HttpResult<Url> {
         let make_path = |ident: &str| {
             path.map(|p| format!("{}/{}/{}", TUNNELS_API_PATH, ident, p))
                 .unwrap_or_else(|| format!("{}/{}", TUNNELS_API_PATH, ident))
@@ -562,22 +570,29 @@ impl TunnelManagementClient {
     }
 
     /// Builds a URI to a path on the given cluster, if given, or to the global
-    /// service if nont is provided.
-    fn build_uri(&self, cluster_id: Option<&str>, path: &str) -> Url {
+    /// service if none is provided.
+    fn build_uri(&self, cluster_id: Option<&str>, path: &str) -> HttpResult<Url> {
         let mut uri =
             Url::parse(&self.environment.service_uri).expect("expected valid service_uri");
 
         if let Some(cluster_id) = cluster_id {
             let hostname = uri.host_str().unwrap_or("");
-            if !self.is_custom_domain && !hostname.starts_with(&format!("{}.", cluster_id)) {
-                let new_hostname = format!("{}.{}", cluster_id, hostname).replace("global.", "");
-                uri.set_host(Some(&new_hostname)).unwrap();
+            if !self.is_custom_domain {
+                if !is_valid_cluster_id_for_host(cluster_id, hostname) {
+                    return Err(HttpError::InvalidClusterId(cluster_id.to_owned()));
+                }
+                if !hostname.starts_with(&format!("{}.", cluster_id)) {
+                    let new_hostname =
+                        format!("{}.{}", cluster_id, hostname).replace("global.", "");
+                    uri.set_host(Some(&new_hostname))
+                        .map_err(|_| HttpError::InvalidClusterId(cluster_id.to_owned()))?;
+                }
             }
         }
 
         uri.set_path(path);
 
-        uri
+        Ok(uri)
     }
 
     /// Makes a request and applies the additional tunnel options to the headers and query string.
@@ -693,6 +708,31 @@ impl TunnelManagementClient {
         }
         tunnel_id
     }
+}
+
+fn is_valid_cluster_id_for_host(cluster_id: &str, base_hostname: &str) -> bool {
+    let lower = cluster_id.to_ascii_lowercase();
+    if matches!(lower.as_str(), "asse" | "aue" | "brs" | "euw" | "use") {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    let letters = bytes.iter().take_while(|b| b.is_ascii_lowercase()).count();
+    let digits = bytes[letters..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if letters + digits == bytes.len() && (3..=4).contains(&letters) && (1..=3).contains(&digits) {
+        return true;
+    }
+    if base_hostname.eq_ignore_ascii_case("localhost")
+        || base_hostname.eq_ignore_ascii_case("tunnels.local.api.visualstudio.com")
+    {
+        return lower == "localhost"
+            || (lower.len() == "localhost".len() + 1
+                && lower.starts_with("localhost")
+                && matches!(lower.as_bytes().last(), Some(b'1'..=b'9')));
+    }
+    false
 }
 
 struct ClusterRecommendationsResult {
@@ -1087,15 +1127,59 @@ mod tests {
         let builder =
             super::new_tunnel_management_for_custom_domain("rs-sdk-tests", "app.github.dev");
         let client: super::TunnelManagementClient = builder.into();
-        let url = client.build_uri(Some("usw2"), "/tunnels/tnnl0001");
+        let url = client.build_uri(Some("usw2"), "/tunnels/tnnl0001").unwrap();
         assert_eq!(url.host_str().unwrap(), "cp.app.github.dev");
+    }
+
+    #[test]
+    fn build_uri_validates_cluster_id() {
+        let client: super::TunnelManagementClient =
+            super::new_tunnel_management("rs-sdk-tests").into();
+        for valid in ["usw2", "USW2", "euw", "auc1"] {
+            let url = client.build_uri(Some(valid), "/tunnels").unwrap();
+            let prefix = format!("{}.", valid.to_lowercase());
+            assert!(url.host_str().unwrap().starts_with(&prefix), "{valid}");
+        }
+        for invalid in [
+            "",
+            "localhost",
+            "usw2.eun1",
+            "usw2\n",
+            "not-a-cluster",
+            "us2",
+            "usw2000",
+        ] {
+            assert!(
+                matches!(
+                    client.build_uri(Some(invalid), "/tunnels"),
+                    Err(super::HttpError::InvalidClusterId(id)) if id == invalid
+                ),
+                "{invalid:?}"
+            );
+        }
+        assert!(client.build_uri(None, "/tunnels").is_ok());
+    }
+
+    #[test]
+    fn cluster_id_validation_matches_contract_pattern() {
+        let pattern = regex::Regex::new(crate::contracts::CLUSTER_ID_PATTERN).unwrap();
+        for id in [
+            "asse", "aue", "brs", "euw", "use", "usw2", "auc1", "asse12", "usw123", "usw1234",
+            "us2", "usw", "abcde1", "2usw", "usw2a", "",
+        ] {
+            assert_eq!(
+                super::is_valid_cluster_id_for_host(id, "example.test"),
+                pattern.is_match(id),
+                "{id:?}"
+            );
+        }
     }
 
     #[test]
     fn standard_service_uri_replaces_cluster_id() {
         let builder = super::new_tunnel_management("rs-sdk-tests");
         let client: super::TunnelManagementClient = builder.into();
-        let url = client.build_uri(Some("usw2"), "/tunnels/tnnl0001");
+        let url = client.build_uri(Some("usw2"), "/tunnels/tnnl0001").unwrap();
         assert!(
             url.host_str().unwrap().starts_with("usw2."),
             "Expected hostname to start with usw2., got {}",
@@ -1130,8 +1214,8 @@ mod tests {
     #[tokio::test]
     async fn create_uses_authenticated_recommendation() {
         let server = TestServer::start(vec![
-            TestResponse::ok(recommendation_response(Some("recommended"))),
-            TestResponse::ok(tunnel_response("recommended")),
+            TestResponse::ok(recommendation_response(Some("usw2"))),
+            TestResponse::ok(tunnel_response("usw2")),
         ])
         .await;
         let client = test_client(&server, Authorization::Bearer("token".to_owned()));
@@ -1141,7 +1225,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(tunnel.cluster_id.as_deref(), Some("recommended"));
+        assert_eq!(tunnel.cluster_id.as_deref(), Some("usw2"));
         let requests = server.finish().await;
         assert_eq!(requests.len(), 2);
         assert!(requests[0].target.starts_with("/clusters/recommendations?"));
@@ -1150,7 +1234,7 @@ mod tests {
         assert!(requests[1]
             .host
             .as_deref()
-            .map_or(false, |host| host.starts_with("recommended.localhost")));
+            .map_or(false, |host| host.starts_with("usw2.localhost")));
         assert_eq!(
             requests[1].header_values(super::CLUSTER_SOURCE_HEADER_NAME),
             ["recommended"]
@@ -1162,8 +1246,8 @@ mod tests {
         for status in [401, 403] {
             let server = TestServer::start(vec![
                 TestResponse::status(status),
-                TestResponse::ok(recommendation_response(Some("recommended"))),
-                TestResponse::ok(tunnel_response("recommended")),
+                TestResponse::ok(recommendation_response(Some("usw2"))),
+                TestResponse::ok(tunnel_response("usw2")),
             ])
             .await;
             let client = test_client(&server, Authorization::Bearer("token".to_owned()));
@@ -1319,7 +1403,7 @@ mod tests {
         client
             .create_tunnel(
                 Tunnel {
-                    cluster_id: Some("explicit".to_owned()),
+                    cluster_id: Some("usw2".to_owned()),
                     ..Tunnel::default()
                 },
                 &options,
@@ -1333,11 +1417,37 @@ mod tests {
         assert!(requests[0]
             .host
             .as_deref()
-            .map_or(false, |host| host.starts_with("explicit.localhost")));
+            .map_or(false, |host| host.starts_with("usw2.localhost")));
         assert_eq!(requests[0].header_values("x-caller-header"), ["caller"]);
         assert_eq!(
             requests[0].header_values(super::CLUSTER_SOURCE_HEADER_NAME),
             ["explicit"]
+        );
+    }
+
+    #[tokio::test]
+    async fn create_tunnel_falls_back_when_recommended_cluster_is_invalid() {
+        let server = TestServer::start(vec![
+            TestResponse::ok(recommendation_response(Some("not-a-cluster"))),
+            TestResponse::ok(tunnel_response("usw2")),
+        ])
+        .await;
+        let client = test_client(&server, Authorization::Anonymous);
+
+        client
+            .create_tunnel(Tunnel::default(), NO_REQUEST_OPTIONS)
+            .await
+            .unwrap();
+
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1]
+            .host
+            .as_deref()
+            .map_or(false, |host| host.starts_with("localhost")));
+        assert_eq!(
+            requests[1].header_values(super::CLUSTER_SOURCE_HEADER_NAME),
+            ["fallback-error"]
         );
     }
 
@@ -1433,8 +1543,7 @@ mod tests {
         authorization: Authorization,
     ) -> super::TunnelManagementClient {
         let http_client = reqwest::Client::builder()
-            .resolve("recommended.localhost", server.address)
-            .resolve("explicit.localhost", server.address)
+            .resolve("usw2.localhost", server.address)
             .build()
             .unwrap();
         let mut builder = super::new_tunnel_management("rs-sdk-tests");
