@@ -39,7 +39,7 @@ variables:
 steps:
 - template: typescript-build-steps.yaml
 
-- task: EsrpRelease@11
+- task: EsrpRelease@15
   inputs:
     connectedservicename: '$(EsrpConnectedServiceName)'
     usemanagedidentity: true
