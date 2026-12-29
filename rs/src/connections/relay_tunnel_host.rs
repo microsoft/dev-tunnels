@@ -584,6 +584,13 @@ async fn serve_client_session_configured(
         tokio::select! {
             incoming = events.recv() => match incoming {
                 Some(Incoming::ChannelOpen(open)) => {
+                    // Unlike the C# and TypeScript hosts, which reject `direct-tcpip`,
+                    // this host accepts it for the client's fallback to ports that were
+                    // not announced in time. Both channel types use only the requested
+                    // port: the requested host address is ignored, only ports in the
+                    // forwarded port map are accepted, and the connection is passed to
+                    // that port's local handler. A client cannot use either channel type
+                    // to connect to other addresses or ports.
                     if !matches!(open.channel_type(), "forwarded-tcpip" | "direct-tcpip") {
                         open.reject(ChannelOpenFailure::UnknownChannelType, "unknown channel type")
                             .await;
