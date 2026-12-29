@@ -36,6 +36,8 @@ import {
     PromiseCompletionSource,
     SshAlgorithms,
     SshAuthenticationType,
+    SshChannelError,
+    SshChannelOpenFailureReason,
     SshClientCredentials,
     SshClientSession,
     SshConnectionError,
@@ -174,6 +176,29 @@ export class TunnelHostAndClientTests {
         });
 
         return sshSession;
+    }
+
+    // Starts a local TCP server that records connections, to detect connections that must not happen.
+    private async startSentinelServer(): Promise<{ port: number; connectionCount: () => number; close(): void }> {
+        let connectionCount = 0;
+        const server = net.createServer((socket) => {
+            connectionCount++;
+            socket.destroy();
+        });
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        return {
+            port: (server.address() as net.AddressInfo).port,
+            connectionCount: () => connectionCount,
+            close: () => server.close(),
+        };
+    }
+
+    private async assertDirectTcpipRejected(pfs: PortForwardingService, port: number): Promise<void> {
+        await assert.rejects(
+            pfs.streamToRemotePort('127.0.0.1', port),
+            (e: Error) => e instanceof SshChannelError &&
+                e.reason === SshChannelOpenFailureReason.administrativelyProhibited,
+        );
     }
 
     // Connects a relay client to a duplex stream and returns the SSH server session
@@ -711,6 +736,122 @@ export class TunnelHostAndClientTests {
 
         clientSshSession.dispose();
         multiChannelStream.dispose();
+    }
+
+    @test
+    public async connectRelayClientRejectsDirectTcpip() {
+        const sentinel = await this.startSentinelServer();
+        const relayClient = new TestTunnelRelayTunnelClient();
+        try {
+            const tunnel = this.createRelayTunnel();
+            const serverSshSession = await this.connectRelayClient({relayClient, tunnel});
+            const pfs = serverSshSession.activateService(PortForwardingService);
+
+            await this.assertDirectTcpipRejected(pfs, sentinel.port);
+            assert.strictEqual(sentinel.connectionCount(), 0);
+        } finally {
+            await relayClient.dispose();
+            sentinel.close();
+        }
+    }
+
+    @test
+    public async connectRelayHostRejectsDirectTcpipToForwardedPort() {
+        const sentinel = await this.startSentinelServer();
+        const managementClient = new MockTunnelManagementClient();
+        managementClient.hostRelayUri = this.mockHostRelayUri;
+        const relayHost = new TunnelRelayTunnelHost(managementClient);
+
+        const tunnel = this.createRelayTunnel([sentinel.port]);
+        await managementClient.createTunnel(tunnel);
+        const multiChannelStream = await this.connectRelayHost({relayHost, tunnel});
+        const clientRelayStream = await multiChannelStream.openStream(
+            TunnelRelayTunnelHost.clientStreamChannelType,
+        );
+        const clientSshSession = this.createSshClientSession();
+        try {
+            const pfs = clientSshSession.activateService(PortForwardingService);
+            pfs.acceptLocalConnectionsForForwardedPorts = false;
+            await clientSshSession.connect(new NodeStream(clientRelayStream));
+            await clientSshSession.authenticate({ username: 'tunnel', password: undefined });
+            await pfs.waitForForwardedPort(sentinel.port);
+
+            await this.assertDirectTcpipRejected(pfs, sentinel.port);
+            assert.strictEqual(sentinel.connectionCount(), 0);
+        } finally {
+            clientSshSession.dispose();
+            multiChannelStream.dispose();
+            await relayHost.dispose();
+            sentinel.close();
+        }
+    }
+
+    @test
+    public async connectRelayClientV2RejectsDirectTcpip() {
+        const sentinel = await this.startSentinelServer();
+        const relayClient = new TestTunnelRelayTunnelClient();
+        try {
+            const tunnel = this.createRelayTunnel();
+            const relaySshSession = await this.connectRelayClient({
+                relayClient,
+                tunnel,
+                clientStreamFactory: async (stream) =>
+                    ({ stream, protocol: TunnelRelayTunnelClient.webSocketSubProtocolv2 }),
+            });
+            const pfs = relaySshSession.activateService(PortForwardingService);
+
+            await this.assertDirectTcpipRejected(pfs, sentinel.port);
+            assert.strictEqual(sentinel.connectionCount(), 0);
+        } finally {
+            await relayClient.dispose();
+            sentinel.close();
+        }
+    }
+
+    @test
+    public async connectRelayHostV2RejectsDirectTcpip() {
+        const sentinel = await this.startSentinelServer();
+        const managementClient = new MockTunnelManagementClient();
+        managementClient.hostRelayUri = this.mockHostRelayUri;
+        const relayHost = new TunnelRelayTunnelHost(managementClient);
+        const tunnel = this.createRelayTunnel([sentinel.port]);
+        await managementClient.createTunnel(tunnel);
+
+        // The V2 host connects its SSH session directly to the relay. The relay offers the
+        // "none" key exchange, as the V2 protocol does.
+        const relayConfig = new SshSessionConfiguration();
+        relayConfig.keyExchangeAlgorithms.splice(0, 0, SshAlgorithms.keyExchange.none);
+        relayConfig.addService(PortForwardingService);
+        const relaySshSession = new SshServerSession(relayConfig);
+        relaySshSession.onRequest((e) => {
+            e.isAuthorized =
+                e.request.requestType == 'tcpip-forward' ||
+                e.request.requestType == 'cancel-tcpip-forward';
+        });
+        const pfs = relaySshSession.activateService(PortForwardingService);
+        pfs.acceptLocalConnectionsForForwardedPorts = false;
+
+        const [relayStream, hostStream] = await DuplexStream.createStreams();
+        const relayConnectPromise = relaySshSession.connect(relayStream);
+        relayHost.streamFactory = MockTunnelRelayStreamFactory.from(
+            hostStream,
+            TunnelRelayTunnelHost.webSocketSubProtocolv2,
+        );
+        try {
+            await relayHost.connect(tunnel);
+            await relayConnectPromise;
+            await pfs.waitForForwardedPort(sentinel.port);
+
+            // The SSH library rejects with "administratively prohibited" only when the host
+            // disables connections to non-forwarded ports. Otherwise the host's own channel
+            // handler rejects the channel as an unknown type.
+            await this.assertDirectTcpipRejected(pfs, sentinel.port);
+            assert.strictEqual(sentinel.connectionCount(), 0);
+        } finally {
+            await relayHost.dispose();
+            relaySshSession.dispose();
+            sentinel.close();
+        }
     }
 
     @test

@@ -318,6 +318,10 @@ export class TunnelRelayTunnelClient extends TunnelConnectionSession implements 
             return;
         }
 
+        // All tunnel hosts and clients should disable this because they do not use it (for now)
+        // and leaving it enabled is a potential security issue.
+        pfs.acceptRemoteConnectionsForNonForwardedPorts = false;
+
         // Do not start forwarding local connections for browser client connections or if this is not allowed.
         if (this.acceptLocalConnectionsForForwardedPortsValue && isNode()) {
             pfs.tcpListenerFactory = new RetryTcpListenerFactory(

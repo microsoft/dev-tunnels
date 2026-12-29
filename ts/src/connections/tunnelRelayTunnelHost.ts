@@ -235,6 +235,7 @@ export class TunnelRelayTunnelHost extends TunnelConnectionSession implements Tu
             });
 
             const hostPfs = session.activateService(PortForwardingService);
+            hostPfs.acceptRemoteConnectionsForNonForwardedPorts = false;
             hostPfs.messageFactory = this;
             hostPfs.onForwardedPortConnecting(this.onForwardedPortConnecting, this, this.sshSessionDisposables);
         }
@@ -505,6 +506,11 @@ export class TunnelRelayTunnelHost extends TunnelConnectionSession implements Tu
 
         session.onKeepAliveFailed((count) => this.onKeepAliveFailed(count));
         session.onKeepAliveSucceeded((count) => this.onKeepAliveSucceeded(count));
+
+        // All tunnel hosts and clients should disable this because they do not use it (for now)
+        // and leaving it enabled is a potential security issue.
+        const pfs = session.activateService(PortForwardingService);
+        pfs.acceptRemoteConnectionsForNonForwardedPorts = false;
 
         try {
             const nodeStream = new NodeStream(stream);
