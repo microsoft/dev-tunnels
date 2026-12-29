@@ -1089,8 +1089,9 @@ func (m *Manager) buildUri(clusterId string, path string, options *TunnelRequest
 			return nil, err
 		}
 		// tunnels.local.api.visualstudio.com resolves to localhost (for local development).
-		if baseAddress.Host != "localhost" &&
-			baseAddress.Host != "tunnels.local.api.visualstudio.com" &&
+		hostname := baseAddress.Hostname()
+		if hostname != "localhost" &&
+			hostname != "tunnels.local.api.visualstudio.com" &&
 			!strings.HasPrefix(baseAddress.Host, clusterId+".") {
 			// A specific cluster ID was specified (while not running on localhost).
 			// Prepend the cluster ID to the hostname, and optionally strip a global prefix.
