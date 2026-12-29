@@ -1543,8 +1543,7 @@ mod tests {
         authorization: Authorization,
     ) -> super::TunnelManagementClient {
         let http_client = reqwest::Client::builder()
-            .resolve("recommended.localhost", server.address)
-            .resolve("explicit.localhost", server.address)
+            .resolve("usw2.localhost", server.address)
             .build()
             .unwrap();
         let mut builder = super::new_tunnel_management("rs-sdk-tests");
