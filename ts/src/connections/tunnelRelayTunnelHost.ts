@@ -733,8 +733,8 @@ export class TunnelRelayTunnelHost extends TunnelConnectionSession implements Tu
             }
         }
 
-        for (const [key, forwarder] of Object.entries(this.remoteForwarders)) {
-            if (!ports.some((p) => p.portNumber === forwarder.localPort)) {
+        for (const [key, forwarder] of this.remoteForwarders.entries()) {
+            if (!ports.some((p) => Number(p.portNumber) === forwarder.remotePort)) {
                 this.remoteForwarders.delete(key);
                 forwarder.dispose();
             }

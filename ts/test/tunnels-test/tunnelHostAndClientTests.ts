@@ -7,6 +7,7 @@ import { suite, test, params, slow, timeout } from '@testdeck/mocha';
 import { MockTunnelManagementClient } from './mocks/mockTunnelManagementClient';
 import {
     ForwardedPortConnectingEventArgs,
+    PortForwardChannelOpenMessage,
     PortForwardingService,
 } from '@microsoft/dev-tunnels-ssh-tcp';
 import {
@@ -36,14 +37,17 @@ import {
     PromiseCompletionSource,
     SshAlgorithms,
     SshAuthenticationType,
+    SshChannel,
     SshChannelError,
     SshChannelOpenFailureReason,
     SshClientCredentials,
     SshClientSession,
     SshConnectionError,
+    SshDataWriter,
     SshDisconnectReason,
     SshServerCredentials,
     SshServerSession,
+    SshSession,
     SshSessionConfiguration,
     SshStream,
     Stream,
@@ -55,6 +59,16 @@ import { TestTunnelRelayTunnelClient } from './testTunnelRelayTunnelClient';
 import { TestMultiChannelStream } from './testMultiChannelStream';
 import { CancellationToken, CancellationTokenSource, Disposable } from 'vscode-jsonrpc';
 import { TunnelConnectionOptions } from 'src/connections/tunnelConnectionOptions';
+
+// Matches the extended channel open message that the V2 relay sends to the host:
+// an access token and an E2E encryption flag follow the standard fields.
+class TestPortRelayConnectRequestMessage extends PortForwardChannelOpenMessage {
+    protected onWrite(writer: SshDataWriter): void {
+        super.onWrite(writer);
+        writer.writeString('', 'utf8');
+        writer.writeBoolean(false);
+    }
+}
 
 interface TestConnection {
     relayHost: TunnelRelayTunnelHost;
@@ -199,6 +213,65 @@ export class TunnelHostAndClientTests {
             (e: Error) => e instanceof SshChannelError &&
                 e.reason === SshChannelOpenFailureReason.administrativelyProhibited,
         );
+    }
+
+    // Starts a TCP server that counts accepted connections. It listens on all interfaces,
+    // because the host connects to forwarded ports at "localhost".
+    private async startCountingServer(): Promise<{ port: number; connectionCount: () => number; close(): void }> {
+        let connectionCount = 0;
+        const server = net.createServer((socket) => {
+            connectionCount++;
+            socket.destroy();
+        });
+        await new Promise<void>((resolve) => server.listen(0, resolve));
+        return {
+            port: (server.address() as net.AddressInfo).port,
+            connectionCount: () => connectionCount,
+            close: () => server.close(),
+        };
+    }
+
+    private openForwardedTcpip(session: SshSession, port: number, v2?: boolean): Promise<SshChannel> {
+        const message = v2
+            ? new TestPortRelayConnectRequestMessage()
+            : new PortForwardChannelOpenMessage();
+        message.channelType = PortForwardingService.portForwardChannelType;
+        message.host = '127.0.0.1';
+        message.port = port;
+        message.originatorIPAddress = '127.0.0.1';
+        return session.openChannel(message);
+    }
+
+    private async assertForwardedTcpipReachesServer(
+        session: SshSession,
+        server: { port: number; connectionCount: () => number },
+        v2?: boolean,
+    ): Promise<void> {
+        const before = server.connectionCount();
+        const channel = await this.openForwardedTcpip(session, server.port, v2);
+        try {
+            await until(() => server.connectionCount() === before + 1, 5000);
+        } finally {
+            channel.dispose();
+        }
+    }
+
+    private async assertForwardedTcpipRejected(
+        session: SshSession,
+        server: { port: number; connectionCount: () => number },
+        v2?: boolean,
+    ): Promise<void> {
+        const before = server.connectionCount();
+        await assert.rejects(
+            this.openForwardedTcpip(session, server.port, v2),
+            (e: Error) => e instanceof SshChannelError,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.strictEqual(server.connectionCount(), before);
+    }
+
+    private isRemotePortForwarded(pfs: PortForwardingService, port: number): boolean {
+        return !!pfs.remoteForwardedPorts.find((p) => p.remotePort === port);
     }
 
     // Connects a relay client to a duplex stream and returns the SSH server session
@@ -1474,10 +1547,101 @@ export class TunnelHostAndClientTests {
             await relayHost.refreshPorts();
 
             assert.strictEqual(tunnel.ports!.length, 0);
-            assert.strictEqual(relayHost.remoteForwarders.size, 1);
+            assert.strictEqual(relayHost.remoteForwarders.size, 0);
         } finally {
             clientSshSession.dispose();
             await relayHost.dispose();
+        }
+    }
+
+    @test
+    public async connectRelayHostRefreshPortsRevokesDeletedPort() {
+        const revoked = await this.startCountingServer();
+        const retained = await this.startCountingServer();
+        const managementClient = new MockTunnelManagementClient();
+        managementClient.hostRelayUri = this.mockHostRelayUri;
+        const relayHost = new TunnelRelayTunnelHost(managementClient);
+        const tunnel = this.createRelayTunnel([revoked.port, retained.port]);
+        await managementClient.createTunnel(tunnel);
+        const multiChannelStream = await this.connectRelayHost({relayHost, tunnel});
+        const clientRelayStream = await multiChannelStream.openStream(
+            TunnelRelayTunnelHost.clientStreamChannelType,
+        );
+        const clientSshSession = this.createSshClientSession();
+        const pfs = clientSshSession.activateService(PortForwardingService);
+        pfs.acceptLocalConnectionsForForwardedPorts = false;
+        try {
+            await clientSshSession.connect(new NodeStream(clientRelayStream));
+            await clientSshSession.authenticate({ username: 'tunnel', password: undefined });
+            await until(() => relayHost.remoteForwarders.size === 2, 5000);
+
+            await this.assertForwardedTcpipReachesServer(clientSshSession, revoked);
+
+            await managementClient.deleteTunnelPort(tunnel, revoked.port);
+            await relayHost.refreshPorts();
+
+            assert.strictEqual(relayHost.remoteForwarders.size, 1);
+            await until(() => !this.isRemotePortForwarded(pfs, revoked.port), 5000);
+            await this.assertForwardedTcpipRejected(clientSshSession, revoked);
+            await this.assertForwardedTcpipReachesServer(clientSshSession, retained);
+        } finally {
+            clientSshSession.dispose();
+            multiChannelStream.dispose();
+            await relayHost.dispose();
+            revoked.close();
+            retained.close();
+        }
+    }
+
+    @test
+    public async connectRelayHostV2RefreshPortsRevokesDeletedPort() {
+        const revoked = await this.startCountingServer();
+        const retained = await this.startCountingServer();
+        const managementClient = new MockTunnelManagementClient();
+        managementClient.hostRelayUri = this.mockHostRelayUri;
+        const relayHost = new TunnelRelayTunnelHost(managementClient);
+        const tunnel = this.createRelayTunnel([revoked.port, retained.port]);
+        await managementClient.createTunnel(tunnel);
+
+        // The V2 host connects its SSH session directly to the relay. The relay offers the
+        // "none" key exchange, as the V2 protocol does.
+        const relayConfig = new SshSessionConfiguration();
+        relayConfig.keyExchangeAlgorithms.splice(0, 0, SshAlgorithms.keyExchange.none);
+        relayConfig.addService(PortForwardingService);
+        const relaySshSession = new SshServerSession(relayConfig);
+        relaySshSession.onRequest((e) => {
+            e.isAuthorized =
+                e.request.requestType == 'tcpip-forward' ||
+                e.request.requestType == 'cancel-tcpip-forward';
+        });
+        const pfs = relaySshSession.activateService(PortForwardingService);
+        pfs.acceptLocalConnectionsForForwardedPorts = false;
+
+        const [relayStream, hostStream] = await DuplexStream.createStreams();
+        const relayConnectPromise = relaySshSession.connect(relayStream);
+        relayHost.streamFactory = MockTunnelRelayStreamFactory.from(
+            hostStream,
+            TunnelRelayTunnelHost.webSocketSubProtocolv2,
+        );
+        try {
+            await relayHost.connect(tunnel);
+            await relayConnectPromise;
+            await until(() => relayHost.remoteForwarders.size === 2, 5000);
+
+            await this.assertForwardedTcpipReachesServer(relaySshSession, revoked, true);
+
+            await managementClient.deleteTunnelPort(tunnel, revoked.port);
+            await relayHost.refreshPorts();
+
+            assert.strictEqual(relayHost.remoteForwarders.size, 1);
+            await until(() => !this.isRemotePortForwarded(pfs, revoked.port), 5000);
+            await this.assertForwardedTcpipRejected(relaySshSession, revoked, true);
+            await this.assertForwardedTcpipReachesServer(relaySshSession, retained, true);
+        } finally {
+            await relayHost.dispose();
+            relaySshSession.dispose();
+            revoked.close();
+            retained.close();
         }
     }
 
