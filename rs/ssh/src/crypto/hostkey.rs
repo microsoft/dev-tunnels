@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Host keys: RSA host key pairs for the server role (RFC 8332 signatures),
-//! and verification of RSA, ECDSA (RFC 5656) and Ed25519 (RFC 8709) server
-//! host keys for the client role.
+//! Host keys: RSA (RFC 8332 signatures) and ECDSA P-384/P-256 (RFC 5656)
+//! host key pairs for the server role, and verification of RSA, ECDSA and
+//! Ed25519 (RFC 8709) server host keys for the client role.
 //!
 //! Key generation uses EVP_PKEY, and signatures use EVP_DigestSign/Verify.
 //! Algorithm fetches use the default OpenSSL library context, so provider
@@ -15,7 +15,8 @@ use super::kex::parse_ec_public;
 use crate::error::{Error, Result};
 use crate::wire::{Reader, Writer};
 use openssl::{
-    bn::BigNum,
+    bn::{BigNum, BigNumContext},
+    ec::PointConversionForm,
     ecdsa::EcdsaSig,
     hash::MessageDigest,
     nid::Nid,
@@ -78,11 +79,12 @@ pub enum HostKeyAlg {
 
 impl HostKeyAlg {
     /// Algorithms accepted when verifying a server, in preference order.
+    /// ECDSA is preferred over RSA; RSA remains for hosts without ECDSA keys.
     pub const ALL: &'static [HostKeyAlg] = &[
-        HostKeyAlg::RsaSha512,
-        HostKeyAlg::RsaSha256,
         HostKeyAlg::EcdsaNistp384,
         HostKeyAlg::EcdsaNistp256,
+        HostKeyAlg::RsaSha512,
+        HostKeyAlg::RsaSha256,
         HostKeyAlg::Ed25519,
     ];
 
@@ -111,7 +113,8 @@ impl HostKeyAlg {
     }
 }
 
-/// A server host key pair (RSA only).
+/// A server host key pair: RSA (`rsa-sha2-512`/`rsa-sha2-256`) or ECDSA
+/// (`ecdsa-sha2-nistp384`/`ecdsa-sha2-nistp256`).
 #[derive(Clone)]
 pub struct HostKeyPair {
     key: PKey<Private>,
@@ -132,8 +135,20 @@ impl HostKeyPair {
         Self::from_key(context.keygen()?)
     }
 
-    /// Loads an unencrypted RSA private key from PEM (PKCS#1 or PKCS#8).
-    /// Encrypted keys are rejected without requesting a passphrase.
+    /// Generates a new ECDSA key with OpenSSL. `alg` must be
+    /// `HostKeyAlg::EcdsaNistp384` or `HostKeyAlg::EcdsaNistp256`.
+    pub fn generate_ecdsa(alg: HostKeyAlg) -> Result<Self> {
+        let (curve, _) = ecdsa_curve(alg)?;
+        openssl::init();
+        let mut context = PkeyCtx::new_id(Id::EC)?;
+        context.keygen_init()?;
+        context.set_ec_paramgen_curve_nid(curve)?;
+        Self::from_key(context.keygen()?)
+    }
+
+    /// Loads an unencrypted RSA private key (PKCS#1 or PKCS#8) or ECDSA
+    /// P-384/P-256 private key (SEC1 or PKCS#8) from PEM. Encrypted keys are
+    /// rejected without requesting a passphrase.
     pub fn from_pem(pem: &[u8]) -> Result<Self> {
         let mut password_requested = false;
         let key = PKey::private_key_from_pem_callback(pem, |_| {
@@ -148,7 +163,11 @@ impl HostKeyPair {
 
     /// Signature algorithms this key can produce, in preference order.
     pub fn algorithms(&self) -> &'static [HostKeyAlg] {
-        &[HostKeyAlg::RsaSha512, HostKeyAlg::RsaSha256]
+        match self.public.kind {
+            HostKeyAlg::EcdsaNistp384 => &[HostKeyAlg::EcdsaNistp384],
+            HostKeyAlg::EcdsaNistp256 => &[HostKeyAlg::EcdsaNistp256],
+            _ => &[HostKeyAlg::RsaSha512, HostKeyAlg::RsaSha256],
+        }
     }
 
     /// The public key.
@@ -157,31 +176,84 @@ impl HostKeyPair {
     }
 
     /// Signs `data`, returning an SSH signature blob
-    /// (`string alg-name, string signature`).
+    /// (`string alg-name, string signature`). Fails unless `alg` is one of
+    /// `algorithms()`.
     pub fn sign(&self, alg: HostKeyAlg, data: &[u8]) -> Result<Vec<u8>> {
-        let mut signer = Signer::new(rsa_digest(alg)?, &self.key)?;
-        signer.set_rsa_padding(Padding::PKCS1)?;
-        signer.update(data)?;
-        let signature = signer.sign_to_vec()?;
+        if !self.algorithms().contains(&alg) {
+            return Err(Error::Crypto("signature algorithm does not match key"));
+        }
+        let signature = match alg {
+            HostKeyAlg::EcdsaNistp384 | HostKeyAlg::EcdsaNistp256 => {
+                let (_, digest) = ecdsa_curve(alg)?;
+                let mut signer = Signer::new(digest, &self.key)?;
+                signer.update(data)?;
+                // OpenSSL produces DER; RFC 5656 section 3.1.2 uses two mpints.
+                let der = EcdsaSig::from_der(&signer.sign_to_vec()?)?;
+                let mut components = Writer::new();
+                components
+                    .mpint_unsigned(&der.r().to_vec())
+                    .mpint_unsigned(&der.s().to_vec());
+                components.into_inner()
+            }
+            _ => {
+                let mut signer = Signer::new(rsa_digest(alg)?, &self.key)?;
+                signer.set_rsa_padding(Padding::PKCS1)?;
+                signer.update(data)?;
+                signer.sign_to_vec()?
+            }
+        };
         let mut writer = Writer::new();
         writer.string(alg.name().as_bytes()).string(&signature);
         Ok(writer.into_inner())
     }
 
     fn from_key(key: PKey<Private>) -> Result<Self> {
-        if key.id() != Id::RSA || !(MIN_RSA_BITS..=16384).contains(&key.bits()) {
-            return Err(Error::Crypto("unsupported RSA private key"));
-        }
-        let rsa = key.rsa()?;
-        if !rsa.check_key()? {
-            return Err(Error::Crypto("invalid RSA private key"));
-        }
-        let mut writer = Writer::new();
-        writer
-            .string(b"ssh-rsa")
-            .mpint_unsigned(&rsa.e().to_vec())
-            .mpint_unsigned(&rsa.n().to_vec());
-        let public = PublicKey::from_blob(&writer.into_inner())?;
+        let blob = match key.id() {
+            Id::RSA => {
+                if !(MIN_RSA_BITS..=16384).contains(&key.bits()) {
+                    return Err(Error::Crypto("unsupported RSA private key"));
+                }
+                let rsa = key.rsa()?;
+                if !rsa.check_key()? {
+                    return Err(Error::Crypto("invalid RSA private key"));
+                }
+                let mut writer = Writer::new();
+                writer
+                    .string(b"ssh-rsa")
+                    .mpint_unsigned(&rsa.e().to_vec())
+                    .mpint_unsigned(&rsa.n().to_vec());
+                writer.into_inner()
+            }
+            Id::EC => {
+                let ec = key.ec_key()?;
+                let alg = match ec.group().curve_name() {
+                    Some(Nid::SECP384R1) => HostKeyAlg::EcdsaNistp384,
+                    Some(Nid::X9_62_PRIME256V1) => HostKeyAlg::EcdsaNistp256,
+                    _ => return Err(Error::Crypto("unsupported ECDSA curve")),
+                };
+                ec.check_key()
+                    .map_err(|_| Error::Crypto("invalid ECDSA private key"))?;
+                let mut context = BigNumContext::new()?;
+                let point = ec.public_key().to_bytes(
+                    ec.group(),
+                    PointConversionForm::UNCOMPRESSED,
+                    &mut context,
+                )?;
+                let curve_id: &[u8] = if alg == HostKeyAlg::EcdsaNistp384 {
+                    b"nistp384"
+                } else {
+                    b"nistp256"
+                };
+                let mut writer = Writer::new();
+                writer
+                    .string(alg.key_type().as_bytes())
+                    .string(curve_id)
+                    .string(&point);
+                writer.into_inner()
+            }
+            _ => return Err(Error::Crypto("unsupported private key type")),
+        };
+        let public = PublicKey::from_blob(&blob)?;
         Ok(Self { key, public })
     }
 }
@@ -297,6 +369,15 @@ fn rsa_digest(alg: HostKeyAlg) -> Result<MessageDigest> {
         HostKeyAlg::RsaSha512 => Ok(MessageDigest::sha512()),
         HostKeyAlg::RsaSha256 => Ok(MessageDigest::sha256()),
         _ => Err(Error::Crypto("not an RSA signature algorithm")),
+    }
+}
+
+/// Curve and digest for an ECDSA host key algorithm (RFC 5656 section 6.2.1).
+fn ecdsa_curve(alg: HostKeyAlg) -> Result<(Nid, MessageDigest)> {
+    match alg {
+        HostKeyAlg::EcdsaNistp384 => Ok((Nid::SECP384R1, MessageDigest::sha384())),
+        HostKeyAlg::EcdsaNistp256 => Ok((Nid::X9_62_PRIME256V1, MessageDigest::sha256())),
+        _ => Err(Error::Crypto("not an ECDSA signature algorithm")),
     }
 }
 
@@ -638,7 +719,72 @@ mod tests {
         .private_key_to_pem()?;
         assert!(HostKeyPair::from_pem(&small).is_err());
         let ec = ec_key(Nid::X9_62_PRIME256V1)?;
-        assert!(HostKeyPair::from_pem(&ec.private_key_to_pem_pkcs8()?).is_err());
+        let pair = HostKeyPair::from_pem(&ec.private_key_to_pem_pkcs8()?)?;
+        assert_eq!(pair.algorithms(), [HostKeyAlg::EcdsaNistp256]);
+        let p384 = ec_key(Nid::SECP384R1)?;
+        let sec1 = p384.ec_key()?.private_key_to_pem()?;
+        for pem in [sec1, p384.private_key_to_pem_pkcs8()?] {
+            let pair = HostKeyPair::from_pem(&pem)?;
+            pair.public_key().verify(
+                HostKeyAlg::EcdsaNistp384,
+                b"test",
+                &pair.sign(HostKeyAlg::EcdsaNistp384, b"test")?,
+            )?;
+        }
+        let p521 = ec_key(Nid::SECP521R1)?;
+        assert!(HostKeyPair::from_pem(&p521.private_key_to_pem_pkcs8()?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ecdsa_host_keys_sign_rfc5656_signatures() -> Result<()> {
+        for (alg, curve_id, point_length) in [
+            (HostKeyAlg::EcdsaNistp384, b"nistp384".as_slice(), 97),
+            (HostKeyAlg::EcdsaNistp256, b"nistp256".as_slice(), 65),
+        ] {
+            let pair = HostKeyPair::generate_ecdsa(alg)?;
+            assert_eq!(pair.algorithms(), [alg]);
+            let public = pair.public_key();
+            assert_eq!(public.key_type(), alg.name());
+            let mut reader = Reader::new(public.blob());
+            assert_eq!(reader.string()?, alg.name().as_bytes());
+            assert_eq!(reader.string()?, curve_id);
+            let point = reader.string()?;
+            assert_eq!((point.len(), point[0]), (point_length, 4));
+            reader.finish()?;
+
+            // ECDSA signatures vary; repeat so that r and s cover values with
+            // and without the high bit set (which needs an mpint zero prefix).
+            for message in 0u8..64 {
+                let signature = pair.sign(alg, &[message])?;
+                public.verify(alg, &[message], &signature)?;
+                assert!(public.verify(alg, &[message, 0], &signature).is_err());
+            }
+            for other in [
+                HostKeyAlg::RsaSha512,
+                HostKeyAlg::RsaSha256,
+                HostKeyAlg::Ed25519,
+                if alg == HostKeyAlg::EcdsaNistp384 {
+                    HostKeyAlg::EcdsaNistp256
+                } else {
+                    HostKeyAlg::EcdsaNistp384
+                },
+            ] {
+                assert!(matches!(
+                    pair.sign(other, b"hash"),
+                    Err(Error::Crypto("signature algorithm does not match key"))
+                ));
+            }
+        }
+        let rsa = HostKeyPair::generate_rsa(2048)?;
+        assert!(rsa.sign(HostKeyAlg::EcdsaNistp384, b"hash").is_err());
+        for alg in [
+            HostKeyAlg::RsaSha512,
+            HostKeyAlg::RsaSha256,
+            HostKeyAlg::Ed25519,
+        ] {
+            assert!(HostKeyPair::generate_ecdsa(alg).is_err());
+        }
         Ok(())
     }
 

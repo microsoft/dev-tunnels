@@ -619,7 +619,7 @@ pub(crate) async fn establish<S>(
     stream: S,
     security: Security,
     is_server: bool,
-    host_key: Option<HostKeyPair>,
+    host_keys: Vec<HostKeyPair>,
     verifier: Option<Verifier>,
     username: String,
     limits: Limits,
@@ -627,10 +627,10 @@ pub(crate) async fn establish<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    if is_server && security == Security::Encrypted && host_key.is_none() {
+    if is_server && security == Security::Encrypted && host_keys.is_empty() {
         return Err(Error::Protocol("encrypted server requires a host key"));
     }
-    let transport = Transport::new(security, is_server, host_key, verifier);
+    let transport = Transport::new(security, is_server, host_keys, verifier);
     establish_transport(stream, transport, username, limits).await
 }
 
@@ -1727,7 +1727,7 @@ mod tests {
 
     #[test]
     fn flush_tickets_survive_deferred_data_and_transport_controls() -> Result<()> {
-        let mut transport = Transport::new(Security::None, true, None, None);
+        let mut transport = Transport::new(Security::None, true, Vec::new(), None);
         let mut data = Writer::message(msg::CHANNEL_DATA);
         data.u32(0).string(b"first");
         transport.send(data.into_inner())?;
@@ -1788,7 +1788,7 @@ mod tests {
             };
             let mut config = ClientConfig::new(move |key| key.to_base64() == pin);
             config.limits = limits.clone();
-            let mut transport = Transport::new(Security::Encrypted, true, Some(key), None);
+            let mut transport = Transport::new(Security::Encrypted, true, vec![key], None);
             transport.encoder.set_key_lifetime(8, u64::MAX);
             let (a, b) = tokio::io::duplex(64 * 1024);
             let ((client, _client_events), (server, mut events)) = tokio::try_join!(

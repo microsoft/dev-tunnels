@@ -44,7 +44,7 @@ pub(crate) struct Transport {
     pub session_id: Option<Vec<u8>>,
     pub security: Security,
     pub is_server: bool,
-    host_key: Option<HostKeyPair>,
+    host_keys: Vec<HostKeyPair>,
     verifier: Option<Verifier>,
     pinned_key: Option<Vec<u8>>,
     local_version: Vec<u8>,
@@ -71,7 +71,7 @@ impl Transport {
     pub fn new(
         security: Security,
         is_server: bool,
-        host_key: Option<HostKeyPair>,
+        host_keys: Vec<HostKeyPair>,
         verifier: Option<Verifier>,
     ) -> Self {
         Self {
@@ -88,7 +88,7 @@ impl Transport {
             session_id: None,
             security,
             is_server,
-            host_key,
+            host_keys,
             verifier,
             pinned_key: None,
             local_version: format!("SSH-2.0-tunnels_ssh_{}", env!("CARGO_PKG_VERSION"))
@@ -167,11 +167,18 @@ impl Transport {
         if self.state.is_some() {
             return Ok(());
         }
-        let algorithms = self
-            .host_key
-            .as_ref()
-            .map_or(HostKeyAlg::ALL, HostKeyPair::algorithms);
-        let local = KexInit::local(self.is_server, self.security, algorithms)?;
+        let local = if self.host_keys.is_empty() {
+            KexInit::local(self.is_server, self.security, HostKeyAlg::ALL)?
+        } else {
+            // Advertise every algorithm our keys can sign, in key order.
+            let mut algorithms = Vec::new();
+            for &alg in self.host_keys.iter().flat_map(HostKeyPair::algorithms) {
+                if !algorithms.contains(&alg) {
+                    algorithms.push(alg);
+                }
+            }
+            KexInit::local(self.is_server, self.security, &algorithms)?
+        };
         let local_raw = local.encode();
         self.encode(&local_raw)?;
         self.state = Some(Exchange {
@@ -417,13 +424,18 @@ impl Transport {
             .host_key
             .ok_or(Error::Protocol("missing host key algorithm"))?;
         let mut reader = Reader::new(&payload[1..]);
-        let host_blob = if self.is_server {
-            self.host_key
-                .as_ref()
-                .ok_or(Error::Protocol("missing server host key"))?
-                .public_key()
-                .blob()
-                .to_vec()
+        let host_key = if self.is_server {
+            Some(
+                self.host_keys
+                    .iter()
+                    .find(|key| key.algorithms().contains(&signature_alg))
+                    .ok_or(Error::Protocol("missing server host key"))?,
+            )
+        } else {
+            None
+        };
+        let host_blob = if let Some(host_key) = host_key {
+            host_key.public_key().blob().to_vec()
         } else {
             reader.string()?.to_vec()
         };
@@ -478,9 +490,7 @@ impl Transport {
         )?;
         if self.is_server {
             reader.finish()?;
-            let signature = self
-                .host_key
-                .as_ref()
+            let signature = host_key
                 .ok_or(Error::Protocol("missing host key"))?
                 .sign(signature_alg, &hash)?;
             let mut reply = Writer::message(msg::KEX_ECDH_REPLY);
@@ -630,7 +640,7 @@ mod tests {
             (CipherAlg::Aes256Gcm, None),
             (CipherAlg::Aes256Ctr, Some(MacAlg::HmacSha512)),
         ] {
-            let mut transport = Transport::new(Security::Encrypted, false, None, None);
+            let mut transport = Transport::new(Security::Encrypted, false, Vec::new(), None);
             transport.start_kex(false)?;
             let already_encoded = transport.output_bytes;
             let mut data = Writer::message(msg::CHANNEL_DATA);

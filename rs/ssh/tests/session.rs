@@ -5,6 +5,7 @@ use std::{
     future::{poll_fn, Future},
     io,
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
@@ -17,8 +18,8 @@ use tokio::{
 use tunnels_ssh::{
     client::{self, ClientConfig},
     server::{self, ServerConfig},
-    Channel, ChannelOpenFailure, DisconnectReason, Error, Events, HostKeyPair, Incoming, Limits,
-    Result, Security, Session, TcpipChannelInfo,
+    Channel, ChannelOpenFailure, DisconnectReason, Error, Events, HostKeyAlg, HostKeyPair,
+    Incoming, Limits, Result, Security, Session, TcpipChannelInfo,
 };
 
 type Pair = ((Session, Events), (Session, Events));
@@ -299,6 +300,47 @@ async fn rejected_host_key_never_authenticates() -> Result<()> {
     })
     .await
     .expect("test deadline")
+}
+
+#[tokio::test]
+async fn server_signs_with_the_key_the_client_prefers() -> Result<()> {
+    timeout(Duration::from_secs(30), async {
+        let rsa = HostKeyPair::generate_rsa(2048)?;
+        let p384 = HostKeyPair::generate_ecdsa(HostKeyAlg::EcdsaNistp384)?;
+        let p256 = HostKeyPair::generate_ecdsa(HostKeyAlg::EcdsaNistp256)?;
+        // Server key order must not matter: the client prefers ECDSA P-384.
+        for (keys, expected) in [
+            (vec![rsa.clone(), p384.clone()], &p384),
+            (vec![p384.clone(), rsa.clone()], &p384),
+            (vec![rsa.clone(), p256.clone()], &p256),
+            (vec![rsa.clone()], &rsa),
+        ] {
+            let seen = Arc::new(Mutex::new(None));
+            let record = seen.clone();
+            let client = ClientConfig::new(move |key| {
+                *record.lock().unwrap() = Some(key.clone());
+                true
+            });
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let ((session, _), _) = tokio::try_join!(
+                client::connect(a, client),
+                server::accept(b, ServerConfig::with_host_keys(keys)),
+            )?;
+            assert_eq!(seen.lock().unwrap().as_ref(), Some(&expected.public_key()));
+            drop(session);
+        }
+        Ok(())
+    })
+    .await
+    .expect("test deadline")
+}
+
+#[tokio::test]
+async fn encrypted_server_requires_a_host_key() {
+    assert!(matches!(
+        server::accept(NoIo, ServerConfig::with_host_keys(Vec::new())).await,
+        Err(Error::Protocol("encrypted server requires a host key"))
+    ));
 }
 
 #[tokio::test]

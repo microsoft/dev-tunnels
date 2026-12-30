@@ -79,6 +79,7 @@ await app.StartAsync(cancellation);
 Console.WriteLine($"CA={Convert.ToBase64String(ca.RawData)}");
 Console.WriteLine($"PORT={new Uri(app.Urls.Single()).Port}");
 await completed.Task.WaitAsync(cancellation);
+await app.StopAsync(cancellation);
 
 static async Task RunRelayAsync(
     Stream transport, TraceSource trace, string expectedHostKey, CancellationToken cancellation)
@@ -143,5 +144,13 @@ static async Task RunRelayAsync(
     }
 
     await client.CloseAsync(SshDisconnectReason.ByApplication, "Forwarding verified");
+    await channel.CloseAsync(cancellation);
+    await idle.CloseAsync(cancellation);
+
+    // Let the host process both channel closes before tearing down the WebSocket.
+    // Even a negative reply to the keepalive completes the SSH round trip.
+    await relay.RequestAsync(
+        new SessionRequestMessage { RequestType = "keepalive@openssh.com", WantReply = true },
+        cancellation);
     await relay.CloseAsync(SshDisconnectReason.ByApplication, "Interop verified");
 }

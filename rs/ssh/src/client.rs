@@ -47,7 +47,7 @@ where
         stream,
         config.security,
         false,
-        None,
+        Vec::new(),
         Some(config.host_key_verifier),
         config.username,
         config.limits,
